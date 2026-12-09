@@ -1,0 +1,127 @@
+<!doctype html>
+<html lang="ja">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>LFilter</title>
+  <link rel="stylesheet" href="styles.css">
+  <script src="detector.js" defer></script>
+  <script src="popup.js" defer></script>
+</head>
+<body class="sn-popup">
+  <header class="sn-popup-header">
+    <h1>LFilter</h1>
+    <p>YouTube・X・note で、LINE 登録などへの誘導を検出します。</p>
+  </header>
+  <nav class="sn-popup-nav" aria-label="設定の分類">
+    <button type="button" data-panel="basic" aria-controls="sn-panel-basic" aria-pressed="true">基本設定</button>
+    <button type="button" data-panel="lists" aria-controls="sn-panel-lists" aria-pressed="false">リスト</button>
+    <button type="button" data-panel="rules" aria-controls="sn-panel-rules" aria-pressed="false">判定条件</button>
+  </nav>
+  <p id="sn-popup-status" role="status" aria-live="polite">保存状態を読み込み中…</p>
+  <p id="sn-diagnostic" role="status" hidden></p>
+  <section id="sn-host-permissions" role="status" hidden>
+    <p>サイトへのアクセスが許可されていないため、外部リンクや画像を確認できない場合があります。</p>
+    <button type="button" id="sn-request-host-permissions">サイトへのアクセスを許可</button>
+    <p id="sn-host-permissions-result" aria-live="polite"></p>
+  </section>
+  <main class="sn-popup-main">
+    <section id="sn-panel-basic" aria-label="基本設定">
+      <fieldset id="sn-basic-fields" disabled>
+        <legend>動作設定</legend>
+        <div class="sn-popup-switches">
+          <label><input type="checkbox" data-setting="enabled"> LFilter を有効にする</label>
+          <label><input type="checkbox" data-setting="debugMode"> デバッグ表示</label>
+        </div>
+        <table>
+          <thead><tr><th scope="col">サイト</th><th scope="col">有効</th><th scope="col">自動非表示</th></tr></thead>
+          <tbody>
+            <tr><th scope="row">YouTube</th><td><input type="checkbox" data-setting="enableYoutube" aria-label="YouTube の「有効」"></td><td><input type="checkbox" data-setting="autoYoutube" aria-label="YouTube の「自動非表示」"></td></tr>
+            <tr><th scope="row">X</th><td><input type="checkbox" data-setting="enableX" aria-label="X の「有効」"></td><td><input type="checkbox" data-setting="autoX" aria-label="X の「自動非表示」"></td></tr>
+            <tr><th scope="row">note</th><td><input type="checkbox" data-setting="enableNote" aria-label="note の「有効」"></td><td><input type="checkbox" data-setting="autoNote" aria-label="note の「自動非表示」"></td></tr>
+          </tbody>
+        </table>
+      </fieldset>
+      <p>自動非表示をオフにすると、検出時に「非表示」「今回だけ許可」「常に許可」を選べます。デバッグ表示では非表示の対象を赤い破線で示します。</p>
+      <details>
+        <summary>リストに手動で登録</summary>
+        <form id="sn-add-list">
+          <fieldset disabled>
+            <legend>登録先と登録する対象</legend>
+            <label>サイト <select name="site"><option value="youtube">YouTube</option><option value="x">X</option><option value="note">note</option></select></label>
+            <label>リスト <select name="bucket"><option value="black">非表示</option><option value="white">常に許可</option></select></label>
+            <label for="sn-target">ID・ユーザー名・URL</label>
+            <input id="sn-target" name="target" type="text" required maxlength="4096" spellcheck="false">
+            <button type="submit">登録</button>
+          </fieldset>
+        </form>
+      </details>
+      <details>
+        <summary>YouTube API</summary>
+        <form id="sn-api-form">
+          <fieldset disabled>
+            <legend>YouTube API の設定（任意）</legend>
+            <label for="sn-api-key">API キー</label>
+            <input id="sn-api-key" type="password" autocomplete="off" maxlength="200">
+            <button type="submit">API キーを保存・消去</button>
+            <p>保存済みの API キーを消去するには、入力欄を空にしてボタンを押してください。</p>
+            <label><input type="checkbox" data-setting="checkComments"> 投稿者本人のコメントも検査</label>
+          </fieldset>
+        </form>
+      </details>
+      <details>
+        <summary>調査設定</summary>
+        <fieldset id="sn-research-fields" disabled>
+          <legend>調査設定</legend>
+          <label for="sn-research-concurrency">同時に調査する数</label>
+          <input id="sn-research-concurrency" type="number" min="1" max="20" step="1" required aria-describedby="sn-research-concurrency-help">
+          <p id="sn-research-concurrency-help">1〜20 の整数（初期値：8）</p>
+        </fieldset>
+      </details>
+      <details>
+        <summary>バックアップ・初期化</summary>
+        <fieldset id="sn-data-fields" disabled>
+          <legend>バックアップ・初期化</legend>
+          <button type="button" id="sn-export">バックアップを保存</button>
+          <label>バックアップを読み込んで統合（JSON ファイル） <input type="file" id="sn-import" accept=".json,application/json"></label>
+          <button type="button" id="sn-clear-cache">検出結果の一時データを消去</button>
+          <button type="button" id="sn-reset">「有効」と判定条件を初期化</button>
+          <p>初期化すると、「LFilter を有効にする」と各サイトの「有効」をオンに戻し、判定条件に追加した項目と検出結果の一時データを消去します。リスト、各サイトの「自動非表示」、「デバッグ表示」、YouTube API、調査設定は保持します。</p>
+        </fieldset>
+      </details>
+    </section>
+    <section id="sn-panel-lists" aria-label="リスト" hidden>
+      <nav class="sn-popup-nav" aria-label="リストのサイト">
+        <button type="button" data-list-site="x" aria-controls="sn-saved-lists" aria-pressed="true">X</button>
+        <button type="button" data-list-site="youtube" aria-controls="sn-saved-lists" aria-pressed="false">YouTube</button>
+        <button type="button" data-list-site="note" aria-controls="sn-saved-lists" aria-pressed="false">note</button>
+      </nav>
+      <div id="sn-saved-lists"></div>
+    </section>
+    <section id="sn-panel-rules" aria-label="判定条件" hidden>
+      <p>URL にパス（ドメイン名の後ろの部分）がある場合は、ドメイン名とパスの両方が完全に一致するリンクが対象です。「検出から除外するリンク」は「検出するリンク」より優先します。</p>
+      <fieldset id="sn-rule-fields" disabled>
+        <legend>判定条件</legend>
+        <form data-rule="customDomains">
+          <label for="sn-positive">検出するリンク（URL またはドメイン名）</label>
+          <input id="sn-positive" name="rule" type="text" spellcheck="false" placeholder="example.com" required>
+          <button type="submit">追加</button>
+          <ul aria-label="登録済みの「検出するリンク」"></ul>
+        </form>
+        <form data-rule="customExcludedLinks">
+          <label for="sn-excluded">検出から除外するリンク（URL またはドメイン名）</label>
+          <input id="sn-excluded" name="rule" type="text" spellcheck="false" placeholder="https://example.com/help" required>
+          <button type="submit">追加</button>
+          <ul aria-label="登録済みの「検出から除外するリンク」"></ul>
+        </form>
+        <form data-rule="customKeywords">
+          <label for="sn-keywords">URL の近くにあるキーワード（2文字以上）</label>
+          <input id="sn-keywords" name="rule" type="text" required>
+          <button type="submit">追加</button>
+          <ul aria-label="登録済みの「URL の近くにあるキーワード」"></ul>
+        </form>
+      </fieldset>
+    </section>
+  </main>
+</body>
+</html>

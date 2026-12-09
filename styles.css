@@ -1,0 +1,213 @@
+[data-sn-hidden="1"] {
+  display: none !important;
+}
+/* 非表示フラグを落とさず、YouTube のメニュー配置に必要な座標だけを提供する。 */
+[data-sn-hidden="1"][data-sn-yt-feedback-anchor] {
+  display: block !important;
+  position: fixed !important;
+  inset: 0 auto auto 0 !important;
+  width: min(360px, 100vw) !important;
+  height: auto !important;
+  margin: 0 !important;
+  opacity: 0 !important;
+}
+/* 幾何とサイト側の表示状態は変えず、描画とポインター入力だけを抑える。 */
+html[data-sn-yt-feedback-opening="1"] :is(
+  tp-yt-iron-dropdown, yt-contextual-sheet-layout, yt-contextual-sheet-view-model,
+  ytd-menu-popup-renderer, ytd-popup-container [role="menu"]
+),
+[data-sn-yt-feedback-popup] {
+  clip-path: inset(50%) !important;
+}
+html[data-sn-yt-feedback-opening="1"] :is(
+  tp-yt-iron-dropdown, yt-contextual-sheet-layout, yt-contextual-sheet-view-model,
+  ytd-menu-popup-renderer, ytd-popup-container [role="menu"]
+),
+html[data-sn-yt-feedback-opening="1"] :is(
+  tp-yt-iron-dropdown, yt-contextual-sheet-layout, yt-contextual-sheet-view-model,
+  ytd-menu-popup-renderer, ytd-popup-container [role="menu"]
+) *,
+[data-sn-yt-feedback-anchor],
+[data-sn-yt-feedback-anchor] *,
+[data-sn-yt-feedback-popup],
+[data-sn-yt-feedback-popup] * {
+  pointer-events: none !important;
+}
+[data-sn-progress="1"] { outline: 2px solid #ce6c21 !important; outline-offset: -2px !important; }
+[data-sn-debug="black"] {
+  outline: 2px dashed #d13232 !important;
+  outline-offset: -2px !important;
+}
+/* note ではカード・本文の内側に枠を重ねない。 */
+[data-sn-note-outline="1"][data-sn-progress="1"],
+[data-sn-note-outline="1"][data-sn-debug="black"] {
+  outline-offset: 2px !important;
+}
+.sn-bar[data-sn-owned],
+.sn-replacement[data-sn-owned],
+.sn-toast[data-sn-owned] {
+  box-sizing: border-box;
+  border: 1px solid #8797aa;
+  border-radius: 6px;
+  background: #f5f8fc;
+  color: #172335;
+  font: 13px/1.45 system-ui, sans-serif;
+  padding: 6px 8px;
+  text-align: start;
+}
+.sn-bar[data-sn-owned] {
+  display: flex;
+  position: relative;
+  z-index: 2147483000;
+  pointer-events: auto !important;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px 7px;
+  margin: 4px 0;
+}
+.sn-bar[data-sn-owned].sn-player-bar {
+  position: absolute;
+  inset: 6px auto auto 6px;
+  margin: 0;
+  max-width: calc(100% - 12px);
+  width: max-content;
+}
+.sn-bar[data-sn-owned] .sn-caption {
+  overflow-wrap: anywhere;
+}
+.sn-bar[data-sn-owned] .sn-choice {
+  display: inline-block;
+  position: relative;
+  pointer-events: auto !important;
+  border: 1px solid #8797aa;
+  border-radius: 4px;
+  background: #fff;
+  color: #172335;
+  cursor: pointer;
+  font: inherit;
+  padding: 2px 6px;
+  white-space: nowrap;
+}
+.sn-bar[data-sn-owned] .sn-choice:hover {
+  background: #e9f1ff;
+}
+.sn-bar[data-sn-owned] .sn-choice:focus-visible {
+  outline: 2px solid #174eb2;
+  outline-offset: 1px;
+}
+.sn-bar[data-sn-owned][aria-busy="true"] .sn-choice {
+  cursor: progress;
+}
+.sn-replacement[data-sn-owned] {
+  display: grid;
+  min-height: 88px;
+  place-items: center;
+}
+.sn-toast[data-sn-owned] {
+  position: fixed;
+  inset: auto 12px 12px auto;
+  max-width: min(340px, calc(100vw - 24px));
+  z-index: 2147483647;
+  pointer-events: none;
+}
+body.sn-popup {
+  box-sizing: border-box;
+  width: 440px;
+  max-width: 100%;
+  height: 600px;
+  margin: 0;
+  padding: 12px;
+  font: 14px/1.45 system-ui, sans-serif;
+  color-scheme: light dark;
+  color: CanvasText;
+  background: Canvas;
+  overflow: auto;
+}
+.sn-popup h1 {
+  font-size: 20px;
+  margin: 0;
+}
+.sn-popup h1 small {
+  font-size: 12px;
+  font-weight: normal;
+}
+.sn-popup h2 {
+  font-size: 15px;
+}
+.sn-popup p {
+  margin: 6px 0 10px;
+}
+.sn-popup .sn-popup-nav {
+  display: flex;
+  gap: 6px;
+}
+.sn-popup button {
+  font: inherit;
+  cursor: pointer;
+}
+.sn-popup button[aria-pressed="true"] {
+  font-weight: bold;
+  text-decoration: underline;
+}
+.sn-popup button:disabled {
+  cursor: default;
+}
+.sn-popup #sn-popup-status {
+  min-height: 21px;
+  padding: 4px 6px;
+  border-inline-start: 3px solid #6083a6;
+}
+.sn-popup #sn-popup-status.sn-error {
+  border-inline-start-color: #d13232;
+  font-weight: bold;
+}
+.sn-popup fieldset {
+  min-width: 0;
+  border: 1px solid #8797aa;
+  border-radius: 5px;
+  margin: 0;
+  padding: 8px;
+}
+.sn-popup .sn-popup-switches {
+  display: grid;
+  gap: 4px;
+}
+.sn-popup table {
+  width: 100%;
+  margin-top: 8px;
+  border-collapse: collapse;
+}
+.sn-popup th,
+.sn-popup td {
+  text-align: start;
+  padding: 3px 5px;
+  border-bottom: 1px solid #8797aa;
+}
+.sn-popup #sn-rule-fields input {
+  box-sizing: border-box;
+  width: min(75%, 300px);
+  font: inherit;
+  margin: 3px 0;
+}
+.sn-popup #sn-rule-fields label {
+  display: block;
+  margin-top: 8px;
+}
+.sn-popup :is(#sn-saved-lists, #sn-rule-fields) ul {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+}
+.sn-popup :is(#sn-saved-lists, #sn-rule-fields) li {
+  display: flex;
+  gap: 8px;
+  justify-content: space-between;
+  align-items: center;
+  padding: 3px 0;
+}
+.sn-popup :is(#sn-saved-lists, #sn-rule-fields) li span {
+  overflow-wrap: anywhere;
+}
+.sn-popup :is(#sn-saved-lists, #sn-rule-fields) li button {
+  flex: 0 0 auto;
+}

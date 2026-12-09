@@ -1,0 +1,46 @@
+{
+  "manifest_version": 3,
+  "name": "LFilter",
+  "version": "0.4.28",
+  "icons": { "32": "icon-32.png" },
+  "description": "YouTube・X・noteのLINE登録などへの誘導を検出します。",
+  "permissions": ["storage", "alarms", "contextMenus", "webRequest"],
+  "host_permissions": [
+    "http://*/*", "https://*/*"
+  ],
+  "background": {
+    "service_worker": "background.js",
+    "scripts": ["detector.js", "diagnostics.js", "cache.js", "vendor.js", "html-source.js", "youtube-about.js", "acquisition.js", "external.js", "verification.js", "background.js"]
+  },
+  "browser_specific_settings": {
+    "gecko": {
+      "id": "lfilter-local@example.invalid",
+      "data_collection_permissions": {
+        "required": ["none"]
+      }
+    }
+  },
+  "action": {
+    "default_title": "LFilter",
+    "default_icon": { "32": "icon-32.png" },
+    "default_popup": "popup.html"
+  },
+  "content_scripts": [
+    {
+      "matches": ["*://*.youtube.com/*", "*://*.x.com/*", "*://*.twitter.com/*", "*://note.com/*"],
+      "js": ["interactions.js"],
+      "run_at": "document_start"
+    },
+    {
+      "matches": [
+        "*://*.youtube.com/*",
+        "*://*.x.com/*",
+        "*://*.twitter.com/*",
+        "*://note.com/*"
+      ],
+      "js": ["detector.js", "diagnostics.js", "youtube-feedback.js", "content.js"],
+      "css": ["styles.css"],
+      "run_at": "document_idle"
+    }
+  ]
+}
