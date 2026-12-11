@@ -79,15 +79,25 @@
   const X_ACTION_RETRY_LIMIT = 2;
   const X_FALLBACK_BATCH_LIMIT = 64;
   const X_ACTION_FALLBACK_DEBOUNCE = 1000;
+  const X_MANUAL_NOTICE_TTL = 60_000;
+  const X_MANUAL_NOTICE_LIMIT = 12;
+  const X_MANUAL_TOAST_MS = 4500;
 
   const pendingXActions = new Map();
   const seenXActions = new Map();
+  const manualXRevs = new Map();
+  const manualXNotices = new Map();
   const xFallbackBatch = new Map();
   const xFallbackOverflow = { mute: 0, block: 0 };
   let activeXAction = null;
   let xActionQuietUntil = 0;
   let xActionTimer = 0;
   let xFallbackTimer = 0;
+  let manualXTimer = 0;
+  let manualXEpoch = 0;
+  let manualXUrl = location.href;
+  let autoToastUntil = 0;
+  let xActionPageAway = false;
   const xLabel = action => action === "block" ? "ブロック" : "ミュート";
 
   function debugXActionSkip(phase, reason) {
@@ -125,13 +135,16 @@
     xFallbackTimer = 0;
     if (contextInvalidated || document.hidden ||
         (!xFallbackBatch.size && !xFallbackOverflow.mute && !xFallbackOverflow.block)) return;
+    if (manualXTimer || manualXNotices.size) {
+      flushManualXNotices();
+      return;
+    }
     const byAction = new Map();
     for (const [handle, action] of xFallbackBatch) {
       let list = byAction.get(action);
       if (!list) byAction.set(action, list = []);
       list.push(handle);
     }
-    xFallbackBatch.clear();
     for (const action of ["mute", "block"]) {
       if (xFallbackOverflow[action] && !byAction.has(action)) byAction.set(action, []);
     }
@@ -146,25 +159,113 @@
         parts.push(`${head}${rest} の自動${xLabel(action)}`);
       }
     }
+    if (!showToast(`${parts.join("、")}を実行できませんでした（非表示リストへの登録は完了しています）。`, null, false)) {
+      return;
+    }
+    xFallbackBatch.clear();
     xFallbackOverflow.mute = 0;
     xFallbackOverflow.block = 0;
-    showToast(`${parts.join("、")}を実行できませんでした（非表示リストへの登録は完了しています）。`, null, false);
+    autoToastUntil = Date.now() + X_MANUAL_TOAST_MS;
   }
 
   function armXFallbackFlush() {
-    if (!xFallbackTimer && (xFallbackBatch.size || xFallbackOverflow.mute || xFallbackOverflow.block)) {
+    if (!xFallbackTimer && !manualXTimer && !manualXNotices.size &&
+        (xFallbackBatch.size || xFallbackOverflow.mute || xFallbackOverflow.block)) {
       xFallbackTimer = setTimeout(flushXFallbackBatch, X_ACTION_FALLBACK_DEBOUNCE);
     }
   }
 
-  function notifyXActionFallback(handle, action, auto = false) {
-    if (contextInvalidated) return;
-    if (!auto) {
-      if (!document.hidden) {
-        showToast(`@${handle} の${xLabel(action)}を実行できませんでした（非表示リストへの登録は完了しています）。`, null, false);
-      }
+  function manualXText(notice) {
+    return `@${notice.handle} の${xLabel(notice.action)}を実行できませんでした（非表示リストへの登録は完了しています）。`;
+  }
+
+  function manualXCurrent(item) {
+    return !contextInvalidated && !xActionPageAway &&
+      item.manualEpoch === manualXEpoch && item.generation === generation &&
+      item.url === location.href;
+  }
+
+  function clearManualXNotices() {
+    manualXEpoch++;
+    clearTimeout(manualXTimer);
+    manualXTimer = 0;
+    autoToastUntil = 0;
+    manualXNotices.clear();
+  }
+
+  function syncManualXUrl() {
+    if (manualXUrl === location.href) return;
+    manualXUrl = location.href;
+    clearManualXNotices();
+  }
+
+  function pruneManualXNotices(now = Date.now()) {
+    for (const [rev, notice] of manualXNotices) {
+      if (notice.until <= now || !manualXCurrent(notice)) manualXNotices.delete(rev);
+    }
+  }
+
+  function flushManualXNotices() {
+    syncManualXUrl();
+    pruneManualXNotices();
+    if (contextInvalidated || document.hidden || xActionPageAway || manualXTimer) return;
+    const next = manualXNotices.entries().next();
+    if (next.done) {
+      armXFallbackFlush();
       return;
     }
+    const remainingAuto = autoToastUntil - Date.now();
+    if (remainingAuto > 0) {
+      manualXTimer = setTimeout(() => {
+        manualXTimer = 0;
+        flushManualXNotices();
+      }, remainingAuto);
+      return;
+    }
+    const [rev, notice] = next.value;
+    if (!showToast(manualXText(notice), null, false)) return;
+    manualXNotices.delete(rev);
+    manualXTimer = setTimeout(() => {
+      manualXTimer = 0;
+      flushManualXNotices();
+    }, X_MANUAL_TOAST_MS);
+  }
+
+  function reportManualXFallback(job, { urlMismatch = false } = {}) {
+    syncManualXUrl();
+    const record = manualXRevs.get(job.rev);
+    if (!record || record.reported || contextInvalidated || xActionPageAway ||
+        job.manualEpoch !== manualXEpoch || job.generation !== generation) return;
+
+    record.reported = true;
+    const notice = {
+      rev: job.rev,
+      handle: job.handle,
+      action: job.action,
+      url: urlMismatch ? location.href : job.url,
+      generation,
+      manualEpoch: manualXEpoch,
+      until: 0
+    };
+    if (!manualXCurrent(notice)) return;
+    const now = Date.now();
+    pruneManualXNotices(now);
+    if (manualXNotices.size >= X_MANUAL_NOTICE_LIMIT) {
+      debugXActionSkip("fallback", "manual-notice-full");
+      return;
+    }
+
+    const until = now + X_MANUAL_NOTICE_TTL;
+    record.until = Math.max(record.until, until);
+    notice.until = until;
+    manualXNotices.set(job.rev, notice);
+    if (!document.hidden) flushManualXNotices();
+  }
+
+  function notifyXActionFallback(job, options = undefined) {
+    if (contextInvalidated) return;
+    if (!job?.auto) return reportManualXFallback(job, options);
+    const { handle, action } = job;
     if (xFallbackBatch.has(handle) || xFallbackBatch.size < X_FALLBACK_BATCH_LIMIT) {
       xFallbackBatch.set(handle, action);
     } else {
@@ -180,7 +281,7 @@
     }
     if (!victim) return false;
     pendingXActions.delete(victim.handle);
-    notifyXActionFallback(victim.handle, victim.action, true);
+    notifyXActionFallback(victim);
     return true;
   }
 
@@ -191,7 +292,7 @@
         pendingXActions.delete(handle);
       } else if (!xActionSameView(job, { allowHidden: job.auto }) || job.expires <= now) {
         pendingXActions.delete(handle);
-        notifyXActionFallback(handle, job.action, job.auto);
+        notifyXActionFallback(job);
       }
     }
 
@@ -207,7 +308,7 @@
     const skipReason =
       !xFeedback ? "feedback-unavailable" :
       contextInvalidated ? "context-invalidated" :
-      (!auto && document.hidden) ? "document-hidden" :
+      xActionPageAway ? "page-away" :
       null;
     if (skipReason !== null) {
       debugXActionSkip("receive", skipReason);
@@ -218,28 +319,55 @@
         typeof auto !== "boolean" || typeof handle !== "string" ||
         D.listKey("x", handle) !== handle ||
         (action !== "mute" && action !== "block") ||
-        (id !== null && (typeof id !== "string" || !/^\d{1,24}$/.test(id)))) return;
+        (id !== null && (typeof id !== "string" || !/^\d{1,24}$/.test(id))) ||
+        typeof url !== "string") return;
 
+    let parsedUrl;
+    try { parsedUrl = new URL(url); } catch { return; }
+    if (!/^https?:$/.test(parsedUrl.protocol) || parsedUrl.username || parsedUrl.password ||
+        D.siteFor(parsedUrl.href) !== "x") return;
+
+    checkRoute();
+    syncManualXUrl();
     for (const [seenRev, until] of seenXActions) {
       if (until <= now) seenXActions.delete(seenRev);
     }
-    if (seenXActions.has(rev) || pendingXActions.get(handle)?.rev >= rev ||
+    for (const [seenRev, record] of manualXRevs) {
+      if (record.until <= now) manualXRevs.delete(seenRev);
+    }
+    if (seenXActions.has(rev) || manualXRevs.has(rev) || pendingXActions.get(handle)?.rev >= rev ||
         (activeXAction?.handle === handle && activeXAction.rev >= rev)) return;
+
+    const job = {
+      rev, timestamp, handle, action, id, url, expires, auto, generation,
+      manualEpoch: manualXEpoch
+    };
+    if (!auto) {
+      if (manualXRevs.size >= X_ACTION_SEEN_LIMIT) {
+        debugXActionSkip("receive", "manual-seen-full");
+        return;
+      }
+      manualXRevs.set(rev, { until: expires, reported: false });
+    }
 
     if (url !== location.href) {
       debugXActionSkip("receive", "url-mismatch");
-      if (seenXActions.size < X_ACTION_SEEN_LIMIT) seenXActions.set(rev, expires);
-      notifyXActionFallback(handle, action, auto);
+      if (auto && seenXActions.size < X_ACTION_SEEN_LIMIT) seenXActions.set(rev, expires);
+      notifyXActionFallback(job, { urlMismatch: true });
+      return;
+    }
+    if (!auto && document.hidden) {
+      debugXActionSkip("receive", "document-hidden");
+      notifyXActionFallback(job);
       return;
     }
 
-    const job = { rev, timestamp, handle, action, id, url, expires, auto, generation };
     requestedRev = Math.max(requestedRev, rev);
     reconcileXActions(now);
 
     const full = !pendingXActions.has(handle) && pendingXActions.size >= X_ACTION_QUEUE_LIMIT;
     if (seenXActions.size >= X_ACTION_SEEN_LIMIT || (full && !(auto && evictXAction()))) {
-      notifyXActionFallback(handle, action, auto);
+      notifyXActionFallback(job);
     } else {
       seenXActions.set(rev, expires);
       pendingXActions.delete(handle);
@@ -251,6 +379,7 @@
   }
 
   function cancelXAction() {
+    clearManualXNotices();
     pendingXActions.clear();
     clearTimeout(xActionTimer);
     xActionTimer = 0;
@@ -269,13 +398,19 @@
     clearTimeout(xFallbackTimer);
     xFallbackTimer = 0;
     for (const [handle, job] of pendingXActions) {
-      if (!job.auto) pendingXActions.delete(handle);
+      if (!job.auto) {
+        pendingXActions.delete(handle);
+        notifyXActionFallback(job);
+      }
     }
+    if (activeXAction && !activeXAction.auto) activeXAction.hiddenDropped = true;
     xFeedback?.cancel(true);
   }
 
   function resumeXActions() {
+    syncManualXUrl();
     reconcileXActions();
+    flushManualXNotices();
     armXFallbackFlush();
     if (pendingXActions.size && !document.hidden) schedule();
   }
@@ -326,7 +461,7 @@
         const target = targets.find(candidate => xActionTargetMatches(job, candidate));
         if (!target) {
           if (job.auto) deferred.push(job);
-          else notifyXActionFallback(handle, job.action, false);
+          else notifyXActionFallback(job);
           continue;
         }
         const { node, hide, id } = target;
@@ -344,6 +479,21 @@
           },
           onResult({ ok, reason }) {
             if (activeXAction === job) activeXAction = null;
+            if (!job.auto) {
+              syncManualXUrl();
+              if (!manualXCurrent(job)) {
+                if (!document.hidden) schedule();
+                return;
+              }
+              if (job.hiddenDropped || document.hidden) {
+                if (!ok && (reason === "yielded" || reason === "unmatched") &&
+                    xActionRecordMatches(job)) {
+                  notifyXActionFallback(job);
+                }
+                if (!document.hidden) schedule();
+                return;
+              }
+            }
             const view = xActionSameView(job, { allowHidden: job.auto });
             const hiddenYield = reason === "yielded" && document.hidden;
             const attempts = (job.attempts ?? 0) + (hiddenYield ? 0 : 1);
@@ -355,14 +505,14 @@
             } else if (!ok && (reason === "unmatched" || reason === "yielded") &&
                 !contextInvalidated && xActionRecordMatches(job) &&
                 !pendingXActions.has(job.handle)) {
-              notifyXActionFallback(job.handle, job.action, job.auto);
+              notifyXActionFallback(job);
             }
             if (!document.hidden) schedule();
           }
         });
         if (!submitted) {
           activeXAction = null;
-          notifyXActionFallback(handle, job.action, job.auto);
+          notifyXActionFallback(job);
           schedule();
         }
         return;
@@ -1175,6 +1325,7 @@
       return;
     }
     if (toast?.isConnected && toast.parentElement !== host) host.append(toast);
+    if (xFeedback) flushManualXNotices();
   }, listenerOptions);
 
   async function ask(type, payload = {}) {
@@ -1298,7 +1449,7 @@
         (typeof message.handle !== "string" || D.listKey("x", message.handle) !== message.handle) ? "invalid-handle" :
         (message.action !== "mute" && message.action !== "block") ? "invalid-action" :
         null;
-      if (reason === null) notifyXActionFallback(message.handle, message.action, true);
+      if (reason === null) notifyXActionFallback({ handle: message.handle, action: message.action, auto: true });
       else debugXActionSkip("fallback", reason);
       return false;
     }
@@ -1340,6 +1491,7 @@
   }
 
   function checkRoute() {
+    if (SITE === "x") syncManualXUrl();
     const next = routeKey();
     if (route === next) return false;
     route = next;
@@ -1446,7 +1598,10 @@
     for (const type of ["pointerdown", "keydown", "click", "contextmenu", "wheel", "touchstart"]) {
       document.addEventListener(type, noteXActionInput, { ...listenerOptions, capture: true, passive: true });
     }
+    addEventListener("hashchange", checkRoute, listenerOptions);
+    window.navigation?.addEventListener?.("currententrychange", checkRoute, listenerOptions);
     addEventListener("pagehide", () => {
+      xActionPageAway = true;
       cancelXAction();
       resetFollowingWhitelist();
     }, listenerOptions);
@@ -1462,8 +1617,10 @@
     clearTimeout(youtubeNavigatingTimer);
     youtubeNavigatingTimer = 0;
     youtubeNavigating = false;
+    xActionPageAway = false;
     checkRoute();
     refresh();
+    if (xFeedback && !document.hidden) resumeXActions();
   }, listenerOptions);
   addEventListener("focus", () => { checkRoute(); refresh(); }, listenerOptions);
   document.addEventListener("visibilitychange", () => {

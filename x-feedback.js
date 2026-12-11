@@ -174,7 +174,7 @@
     }
 
     function settle(job) {
-      if (stopped || !job.clicked) return;
+      if (stopped || !job.clicked || job.userScrolled || inputSeq !== job.clickInputSeq) return;
       const seq = inputSeq;
       const sseq = scrollSeq;
       let count = 0;
@@ -338,8 +338,11 @@
 
     function sweepLate(job) {
       if (stopped || lateTimeout <= 0) return;
+      const startInputSeq = inputSeq;
+      const blockDialogSweep = job.action === "block" && job.rowClicked;
       const until = now() + lateTimeout;
-      const sweep = { id: 0, done: false, job, userOwned: false };
+      const sweep = { id: 0, done: false, job, userOwned: false, escaped: false };
+      const blockInterrupted = () => blockDialogSweep && (sweep.userOwned || inputSeq !== startInputSeq);
       const finish = () => {
         if (sweep.done) return;
         sweep.done = true;
@@ -353,21 +356,22 @@
       const tick = () => {
         sweep.id = 0;
         try {
-          if (stopped || now() >= until) return finish();
+          if (stopped || now() >= until || blockInterrupted()) return finish();
           const userActed = sweep.userOwned;
           const open = surfaces();
           if (open.length === 1) {
             const s = open[0];
-            if (job.action === "block" && job.rowClicked && s.matches(DIALOG) &&
-                matchingDialog(s, job)) {
+            if (blockDialogSweep && s.matches(DIALOG) && matchingDialog(s, job)) {
+              if (blockInterrupted()) return finish();
               if (cancelDialog(s, job.handle)) return finish();
-            } else if (!userActed && s.matches(MENU) && job.button?.isConnected &&
-                       job.button.getAttribute("aria-expanded") === "true") {
+            } else if (!sweep.escaped && !userActed && !blockInterrupted() && s.matches(MENU) &&
+                       job.button?.isConnected && job.button.getAttribute("aria-expanded") === "true") {
               escapeMenu(s);
-              return finish();
+              sweep.escaped = true;
+              if (!blockDialogSweep) return finish();
             }
           }
-          if (userActed && !(job.action === "block" && job.rowClicked)) return finish();
+          if (userActed || blockInterrupted()) return finish();
         } catch {
           return finish();
         }
@@ -405,6 +409,7 @@
           ? job.node.getBoundingClientRect().top : NaN;
         job.button = button;
         job.clicked = true;
+        job.clickInputSeq = inputSeq;
         setOpening(job, "menu");
         button.click();
 
@@ -516,11 +521,13 @@
 
       noteInput(target = null) {
         inputSeq++;
-        if (!target) return;
-        for (const s of sweeps) {
+        for (const s of [...sweeps]) {
           try {
-            if (s.job.button === target || s.job.button?.contains?.(target)) s.userOwned = true;
+            if (target && (s.job.button === target || s.job.button?.contains?.(target))) {
+              s.userOwned = true;
+            }
           } catch {}
+          if (s.userOwned || (s.job.action === "block" && s.job.rowClicked)) s.finish();
         }
       },
 
@@ -535,6 +542,8 @@
             !/^[a-z0-9_]{1,15}$/.test(item.handle) ||
             (item.action !== "mute" && item.action !== "block")) return false;
 
+        for (const id of settleTimers) untimer?.(id);
+        settleTimers.clear();
         seen.set(item.rev, expires);
         const job = active = {
           ...item, expires, opening: false, anchored: false, released: false,
