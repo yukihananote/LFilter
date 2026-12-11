@@ -762,9 +762,14 @@
 
     async function channelDetails(key) {
       const D = globalThis.LFilterDetector;
-      if (!D?.creatorKeys("youtube", [key]).length || circuit("youtube_html")) return null;
+      if (!D?.creatorKeys("youtube", [key]).length) return null;
+      if (circuit("youtube_html")) return { error: "circuit_open", retryAt: circuit("youtube_html") };
       try {
-        const {data} = await watchQ(() => request("watch", new URL(key, ORIGIN.watch)));
+        const {data} = await watchQ(() => {
+          const end = circuit("youtube_html");
+          if (end) throw failure("circuit_open", 0, end);
+          return request("watch", new URL(key, ORIGIN.watch));
+        });
         const marker = /"channelMetadataRenderer"\s*:\s*(?=\{)/g;
         for (let index = 0, match; index < 8 && (match = marker.exec(data)); index++) {
           const meta = jsonObjectAt(data, marker.lastIndex);
@@ -774,10 +779,16 @@
           const name = D.channelName(meta?.title);
           if (keys.includes(key)) return { name, keys: D.creatorKeys("youtube", keys) };
         }
+        return null;
       } catch (error) {
-        if ([429, 503].includes(error.http)) open("youtube_html", LIMIT.htmlCircuit, error.retryAt);
+        if (error?.message === "circuit_open") return { error: "circuit_open", retryAt: error.retryAt };
+        if ([429, 503].includes(error.http)) {
+          const retryAt = open("youtube_html", LIMIT.htmlCircuit, error.retryAt);
+          return { error: "circuit_open", retryAt };
+        }
+        if (error?.http >= 400 && error.http < 500 && error.http !== 408) return null;
+        return { error: error?.message || "network" };
       }
-      return null;
     }
 
     function youtubeFailure(error, prior) {

@@ -408,6 +408,7 @@
       toastTimer: 0,
       firstQueuedAt: 0,
       lastSentAt: 0,
+      notBefore: 0,
       retryCount: 0,
       pendingToastCount: 0,
       warnedLimit: false,
@@ -548,13 +549,16 @@
   function scheduleFollowingFlush(session, delayOverride = null) {
     if (contextInvalidated || !session.pending.size || session.inFlight.size) return;
     const now = Date.now();
-    const waitMs = delayOverride !== null ? Math.max(0, delayOverride) : Math.max(
-      0,
-      Math.min(
-        X_FOLLOWING_IDLE_MS,
-        (session.firstQueuedAt + X_FOLLOWING_MAX_WAIT_MS) - now
+    const waitMs = Math.max(
+      delayOverride !== null ? Math.max(0, delayOverride) : Math.max(
+        0,
+        Math.min(
+          X_FOLLOWING_IDLE_MS,
+          (session.firstQueuedAt + X_FOLLOWING_MAX_WAIT_MS) - now
+        ),
+        (session.lastSentAt + X_FOLLOWING_SEND_GAP_MS) - now
       ),
-      (session.lastSentAt + X_FOLLOWING_SEND_GAP_MS) - now
+      (session.notBefore || 0) - now
     );
     clearTimeout(session.timer);
     session.timer = setTimeout(() => {
@@ -644,10 +648,17 @@
     if (!session.firstQueuedAt && session.pending.size) session.firstQueuedAt = Date.now();
     if (session.retryCount < X_FOLLOWING_RETRY_LIMIT) {
       session.retryCount++;
-      scheduleFollowingFlush(session, 2000 * session.retryCount);
-    } else if (!session.warnedSave) {
-      session.warnedSave = true;
-      showToast("フォロー中アカウントの自動許可を保存できませんでした。");
+      const delay = 2000 * session.retryCount;
+      session.notBefore = Math.max(session.notBefore || 0, Date.now() + delay);
+      scheduleFollowingFlush(session, delay);
+    } else {
+      if (!session.warnedSave) {
+        session.warnedSave = true;
+        showToast("フォロー中アカウントの自動許可を保存できませんでした。");
+      }
+      session.retryCount = 0;
+      session.notBefore = Math.max(session.notBefore || 0, Date.now() + 60000);
+      if (session.pending.size) scheduleFollowingFlush(session);
     }
   }
 

@@ -961,18 +961,28 @@ if (typeof importScripts === "function" && !globalThis.LFilterDetector) {
   const youtubeChannelCache = new Map();
   const youtubeChannelInflight = new Map();
   let youtubeBatchActive = 0;
+  let youtubeCacheGen = 0;
+
+  function clearYoutubeChannelCache() {
+    youtubeCacheGen++;
+    youtubeChannelCache.clear();
+    youtubeChannelInflight.clear();
+  }
 
   function fetchYoutubeChannelDetails(key, acquirer) {
     let inflight = youtubeChannelInflight.get(key);
     if (!inflight) {
       inflight = Promise.resolve().then(() => acquirer.channelDetails(key))
-        .finally(() => youtubeChannelInflight.delete(key));
+        .finally(() => {
+          if (youtubeChannelInflight.get(key) === inflight) youtubeChannelInflight.delete(key);
+        });
       youtubeChannelInflight.set(key, inflight);
     }
     return inflight;
   }
 
-  function cacheYoutubeDetails(entry) {
+  function cacheYoutubeDetails(entry, startedGen = youtubeCacheGen) {
+    if (startedGen !== youtubeCacheGen) return;
     const now = Date.now();
     for (const [k, v] of youtubeChannelCache) {
       if (now - v.at >= YOUTUBE_CHANNEL_CACHE_TTL) youtubeChannelCache.delete(k);
@@ -1045,6 +1055,7 @@ if (typeof importScripts === "function" && !globalThis.LFilterDetector) {
   }
 
   async function resolveYoutubeChannelKey(key, acquirer, deadline) {
+    const startedGen = youtubeCacheGen;
     const cached = youtubeChannelCache.get(key);
     if (cached && Date.now() - cached.at < YOUTUBE_CHANNEL_CACHE_TTL) {
       return cached;
@@ -1058,6 +1069,12 @@ if (typeof importScripts === "function" && !globalThis.LFilterDetector) {
         if ((circuits.youtube_html || 0) > Date.now()) return { circuitOpen: true };
         return null;
       }
+      if (details.error === "circuit_open" || (circuits.youtube_html || 0) > Date.now()) {
+        return { circuitOpen: true };
+      }
+      if (details.error) {
+        return { failed: true, expired: Date.now() >= deadline };
+      }
       const keys = D.creatorKeys("youtube", Array.isArray(details.keys) ? details.keys : []);
       const channelKey = D.blacklistKey("youtube", keys);
       if (!channelKey || !keys.includes(key)) return null;
@@ -1067,7 +1084,7 @@ if (typeof importScripts === "function" && !globalThis.LFilterDetector) {
         name: D.channelName(details.name),
         at: Date.now()
       };
-      cacheYoutubeDetails(entry);
+      cacheYoutubeDetails(entry, startedGen);
       return entry;
     } catch {
       if ((circuits.youtube_html || 0) > Date.now()) return { circuitOpen: true };
@@ -1124,7 +1141,7 @@ if (typeof importScripts === "function" && !globalThis.LFilterDetector) {
             return {
               ok: false, key: primaryKey,
               expired: Boolean(secondary?.expired),
-              transient: Boolean(!secondary || secondary.failed || secondary.expired || secondary.circuitOpen)
+              transient: Boolean(secondary?.failed || secondary?.expired || secondary?.circuitOpen)
             };
           }
           spellings = [...new Set([...primary.keys, ...secondary.keys])];
@@ -1195,6 +1212,8 @@ if (typeof importScripts === "function" && !globalThis.LFilterDetector) {
     const alreadyWhiteKeys = [];
     const protectedBlackKeys = [];
     const limitSkippedKeys = [];
+    const extraUnresolvedKeys = [];
+    const hasBlackHandle = Object.keys(local.black.youtube).some(k => k.startsWith("/@"));
     const seenCanonical = new Set();
     const deletedLegacy = new Set();
     const whiteCount = Object.keys(local.white.youtube).length;
@@ -1210,6 +1229,10 @@ if (typeof importScripts === "function" && !globalThis.LFilterDetector) {
         continue;
       }
       const hasCanonical = has(local.white.youtube, channelKey);
+      if (hasBlackHandle && !spellings.some(k => k.startsWith("/@")) && !hasCanonical) {
+        extraUnresolvedKeys.push(channelKey);
+        continue;
+      }
       const legacyWhite = spellings.filter(k => k !== channelKey && has(local.white.youtube, k));
       if (hasCanonical && !legacyWhite.length) {
         alreadyWhiteKeys.push(channelKey);
@@ -1244,7 +1267,7 @@ if (typeof importScripts === "function" && !globalThis.LFilterDetector) {
       alreadyWhiteKeys,
       protectedBlackKeys,
       limitSkippedKeys,
-      unresolvedKeys: resolvedInfo?.unresolvedKeys || [],
+      unresolvedKeys: [...new Set([...(resolvedInfo?.unresolvedKeys || []), ...extraUnresolvedKeys])],
       retryableKeys: resolvedInfo?.retryableKeys || [],
       circuitOpen: Boolean(resolvedInfo?.circuitOpen),
       circuitRetryAt: resolvedInfo?.retryAt || 0
@@ -1314,7 +1337,8 @@ if (typeof importScripts === "function" && !globalThis.LFilterDetector) {
     const wasBlack = site === "x" && choice === "black" && has(state.local.black.x, key);
     const saved = await commit(state, next, site, key, session);
     await notify(site, saved.local.rev, needsSession);
-    if (site === "x" && choice === "black" && !wasBlack && Number.isInteger(sender.tab?.id)) {
+    if (site === "x" && choice === "black" && !wasBlack && Number.isInteger(sender.tab?.id) &&
+        xActionEnabled(saved.local.settings)) {
       const target = {
         tabId: sender.tab.id, documentId: sender.documentId,
         url: xActionUrl(site, payload, sender), id: payload.id
@@ -1515,7 +1539,7 @@ if (typeof importScripts === "function" && !globalThis.LFilterDetector) {
       case "importData":
         return importData(state, message.payload);
       case "clearCache":
-        youtubeChannelCache.clear();
+        clearYoutubeChannelCache();
         if (verification) await verification.clear(); else await cache.clear();
         const cleared = { ...state.local, rev: state.local.rev + 1, settingsRev: state.local.settingsRev + 1 };
         const clearedState = await commit(state, cleared);
@@ -1534,7 +1558,7 @@ if (typeof importScripts === "function" && !globalThis.LFilterDetector) {
       }
       case "reset": {
         const { local } = state;
-        youtubeChannelCache.clear();
+        clearYoutubeChannelCache();
         const settings = { ...local.settings, enabled: true, enableYoutube: true, enableX: true,
           enableNote: true, customDomains: [], customExcludedLinks: [], customKeywords: [] };
         if (verification) await verification.clear(); else await cache.clear();
@@ -1599,7 +1623,6 @@ if (typeof importScripts === "function" && !globalThis.LFilterDetector) {
       if (channelKey) {
         const hasHandles = [state.local.white, state.local.black, state.session.once]
           .some((table) => Object.keys(table.youtube).some((entry) => entry.startsWith("/@")));
-        let handleUnverified = false;
         if (hasHandles && !keys.some((entry) => entry.startsWith("/@"))) {
           try {
             const details = await step(acquirer.channelDetails(channelKey));
@@ -1607,14 +1630,10 @@ if (typeof importScripts === "function" && !globalThis.LFilterDetector) {
             if (extra.includes(channelKey)) {
               keys = [...new Set([...keys, ...extra])];
               name ||= D.channelName(details.name);
-            } else {
-              handleUnverified = true;
             }
-          } catch {
-            handleUnverified = true;
-          }
+          } catch {}
         }
-        return { keys, name, handleUnverified };
+        return { keys, name, handleUnverified: !keys.some((entry) => entry.startsWith("/@")) };
       }
       const handle = keys.find((value) => value.startsWith("/@"));
       if (!handle) {
@@ -1623,6 +1642,11 @@ if (typeof importScripts === "function" && !globalThis.LFilterDetector) {
         };
       }
       const details = await step(acquirer.channelDetails(handle));
+      if (details?.error) {
+        return {
+          error: TRANSIENT_VIDEO_REASONS.has(details.error) ? "RETRY_LATER" : "VIDEO_CHANNEL_UNRESOLVED"
+        };
+      }
       const resolved = D.creatorKeys("youtube", Array.isArray(details?.keys) ? details.keys : []);
       if (!resolved.includes(handle) || !D.blacklistKey("youtube", resolved)) {
         return { error: "VIDEO_CHANNEL_UNRESOLVED" };
@@ -1658,10 +1682,12 @@ if (typeof importScripts === "function" && !globalThis.LFilterDetector) {
     const state = await restore();
     const existing = state.local.youtubeNames[key] || state.session.youtubeNames[key];
     if (existing && !key.startsWith("/@")) return { name: existing, keys: [key] };
-    return deadlineStep(CONTEXT_VIDEO_TIMEOUT)((await getAcquisition()).channelDetails(key)).catch((error) => {
-      if (error?.message === "timeout") return null;
-      throw error;
-    });
+    return deadlineStep(CONTEXT_VIDEO_TIMEOUT)((await getAcquisition()).channelDetails(key))
+      .then((details) => (details?.error ? null : details))
+      .catch((error) => {
+        if (error?.message === "timeout") return null;
+        throw error;
+      });
   }
 
   W.runtime.onMessage.addListener((message, sender, respond) => {

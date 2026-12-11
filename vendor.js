@@ -10959,22 +10959,25 @@ var LFilterVendor = (() => {
       if (typeof result.sequenceSize === "number" && result.sequenceSize !== -1) {
         const size = result.sequenceSize;
         const index = result.sequenceIndex;
-        if (!Number.isInteger(size) || size < 1 || !Number.isInteger(index) || index < 0 || index >= size) {
+        if (!Number.isInteger(size) || size < 1 || size > 16 || !Number.isInteger(index) || index < 0 || index >= size) {
           incomplete = true;
           continue;
         }
         const key = `${result.sequenceId}\0${size}`;
-        let parts = sequences.get(key);
-        if (!parts) sequences.set(key, parts = new Array(size));
-        parts[index] ??= result.text;
+        let entry = sequences.get(key);
+        if (!entry) sequences.set(key, entry = { parts: new Array(size), conflict: false });
+        if (typeof entry.parts[index] === "string" && entry.parts[index] !== result.text) {
+          entry.conflict = true;
+        } else if (!entry.conflict) {
+          entry.parts[index] = result.text;
+        }
       }
     }
-    for (const parts of sequences.values()) {
-      let complete = true;
-      for (let i2 = 0; i2 < parts.length; i2++) {
+    for (const { parts, conflict } of sequences.values()) {
+      let complete = !conflict;
+      for (let i2 = 0; complete && i2 < parts.length; i2++) {
         if (typeof parts[i2] !== "string") {
           complete = false;
-          break;
         }
       }
       if (complete) texts.push(parts.join(""));
