@@ -71,14 +71,18 @@
     const size = geometry(bytes);
     if (!size || size[2] !== mime || !size[0] || !size[1] || size[0] * size[1] > 4000000) return null;
     const bitmap = await createImageBitmap(new Blob([bytes], { type: mime }));
+    let imageData;
     try {
       if (bitmap.width * bitmap.height > 4000000) return null;
       const canvas = new OffscreenCanvas(bitmap.width, bitmap.height);
       const context = canvas.getContext("2d");
+      if (!context) return null;
       context.drawImage(bitmap, 0, 0);
-      const rgba = context.getImageData(0, 0, bitmap.width, bitmap.height);
-      return { result: globalThis.LFilterVendor.decodeQR(rgba.data, bitmap.width, bitmap.height)?.data || null };
-    } finally { bitmap.close(); }
+      imageData = context.getImageData(0, 0, bitmap.width, bitmap.height);
+    } finally {
+      bitmap.close();
+    }
+    return globalThis.LFilterVendor.decodeQR(imageData);
   }
 
   function create({ transport, now = Date.now, researchConcurrency = 8 } = {}) {
@@ -234,10 +238,11 @@
             }
             if (res?.status !== 200 || !res.bytes || res.bytes.length > 1024 * 1024) { incomplete = true; continue; }
             const decoded = await readQR(res.bytes, res.mime);
-            if (decoded?.result && lineMatch(decoded.result, rules)) return positive;
-            if (!decoded) incomplete = true;
+            if (!decoded) { incomplete = true; continue; }
+            if (decoded.texts.some((text) => lineMatch(text, rules))) return positive;
+            if (decoded.incomplete) incomplete = true;
           } catch (error) {
-            if (error?.message === "timeout" || signal.aborted) {
+            if (error?.message === "timeout" || error?.name === "TimeoutError" || signal.aborted) {
               transientAt = Math.max(transientAt, now() + TRANSIENT.timeout);
               incomplete = true;
               break;
@@ -250,6 +255,9 @@
         if (!incomplete) return negative;
         return transientAt ? { status: "unverified", retryAt: transientAt } : unavailable;
       } catch (error) {
+        if (error?.name === "TimeoutError" || signal.aborted) {
+          return { status: "unverified", retryAt: now() + TRANSIENT.timeout };
+        }
         const transient = TRANSIENT[error?.message];
         return transient ? { status: "unverified", retryAt: now() + transient } : unavailable;
       }

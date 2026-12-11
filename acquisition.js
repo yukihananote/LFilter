@@ -102,9 +102,11 @@
     const channel = is(CHANNEL, d.channelId) ? d.channelId :
       is(CHANNEL, m?.externalChannelId) ? m.externalChannelId : "";
     const owner = urlOf(str(m?.ownerProfileUrl), ORIGIN.watch);
-    const handle = owner && owner.origin === ORIGIN.watch &&
-      is(/^\/@[\p{L}\p{M}\p{N}_.-]{1,60}$/u, owner.pathname.normalize("NFKC"))
-      ? owner.pathname.normalize("NFKC").toLowerCase() : "";
+    let ownerPath = owner?.pathname || "";
+    try { ownerPath = decodeURIComponent(ownerPath); } catch {}
+    const handle = owner && owner.hostname === "www.youtube.com" &&
+      is(/^\/@[\p{L}\p{M}\p{N}_.-]{1,60}$/u, ownerPath.normalize("NFKC"))
+      ? ownerPath.normalize("NFKC").toLowerCase() : "";
     const values = [d.shortDescription, p.attributedDescriptionBodyText?.content,
       d.attributedDescriptionBodyText?.content, m?.attributedDescriptionBodyText?.content,
       m?.description?.simpleText];

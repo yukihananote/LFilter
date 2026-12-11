@@ -27,8 +27,8 @@ if (typeof importScripts === "function" && !globalThis.LFilterDetector) {
     onError: (error) => log(error?.code === "CACHE_INVALID" ? "CACHE_INVALID" : "CACHE_SAVE_FAILED")
   });
   const REQUESTS = new Set(["flushStorage", "patchSettings", "applyDecision", "removeDecision",
-    "saveList", "clearList", "exportData", "importData", "clearCache", "reset", "verifyTarget", "diagnostic", "editRule", "checkHostPermissions"]);
-  const OPERATIONAL = new Set(["researchConcurrency"]);
+    "saveList", "clearList", "exportData", "importData", "clearCache", "reset", "verifyTarget", "diagnostic", "editRule", "checkHostPermissions", "addXFollowingWhitelistBatch", "addYoutubeSubscribedWhitelistBatch"]);
+  const OPERATIONAL = new Set(["researchConcurrency", "xBlacklistAction", "xWhitelistFollowing", "youtubeWhitelistChannels"]);
   const diagnostics = new Map();
   const diagnosticCodes = new Set(["keys", "selector", "body"]);
   const proofs = new Map();
@@ -78,6 +78,7 @@ if (typeof importScripts === "function" && !globalThis.LFilterDetector) {
       settingsFailureReady = Promise.resolve();
     } catch { log("SETTINGS_FAILURE_FLAG_SAVE_FAILED"); }
     await updateBadge();
+    notifyBadgeStatus();
   }
 
   function initDiagnostics() {
@@ -97,11 +98,26 @@ if (typeof importScripts === "function" && !globalThis.LFilterDetector) {
     return diagnosticsReady;
   }
 
+  function notifyBadgeStatus() {
+    void W.runtime.sendMessage({ type: "diagnosticsUpdated" }).catch(() => {});
+  }
+
+  function badgeStatus(now = Date.now()) {
+    const activeCircuits = Object.entries(circuits)
+      .filter(([, until]) => Number.isFinite(until) && until > now)
+      .map(([route, until]) => ({ route, until }));
+    return {
+      kind: settingsFailure ? "error" : activeCircuits.length ? "circuit" :
+        diagnostics.size ? "dom" : null,
+      activeCircuits
+    };
+  }
+
   function publishDiagnostics() {
     const saved = Object.fromEntries(diagnostics);
     diagnosticWrites = diagnosticWrites.then(() => W.storage.session.set({ [DOM_DIAGNOSTICS]: saved }))
       .catch(() => log("DIAGNOSTIC_SAVE_FAILED"));
-    void W.runtime.sendMessage({ type: "diagnosticsUpdated" }).catch(() => {});
+    notifyBadgeStatus();
     return Promise.all([diagnosticWrites, updateBadge()]);
   }
 
@@ -110,11 +126,25 @@ if (typeof importScripts === "function" && !globalThis.LFilterDetector) {
     if (diagnostics.delete(id)) await publishDiagnostics();
   }
 
+  let circuitTimer = 0;
+
   function scheduleCircuitAlert() {
+    clearTimeout(circuitTimer);
+    circuitTimer = 0;
     const now = Date.now();
     const active = Object.values(circuits).filter((time) => time > now);
-    if (active.length) void W.alarms.create("lfilter-circuit", { when: Math.min(...active) });
-    else void W.alarms.clear("lfilter-circuit");
+    if (active.length) {
+      const earliest = Math.min(...active);
+      void W.alarms.create("lfilter-circuit", { when: earliest });
+      circuitTimer = setTimeout(() => {
+        circuitTimer = 0;
+        scheduleCircuitAlert();
+        notifyBadgeStatus();
+      }, Math.min(2147483647, Math.max(50, earliest - now + 20)));
+      circuitTimer?.unref?.();
+    } else {
+      void W.alarms.clear("lfilter-circuit");
+    }
     void updateBadge();
   }
 
@@ -130,6 +160,7 @@ if (typeof importScripts === "function" && !globalThis.LFilterDetector) {
     if (retryAt) circuits[route] = retryAt;
     else delete circuits[route];
     scheduleCircuitAlert();
+    notifyBadgeStatus();
     void W.storage.session.set({ yt_circuit: { ...circuits } }).catch(() => log("CIRCUIT_SAVE_FAILED"));
   }
 
@@ -403,6 +434,9 @@ if (typeof importScripts === "function" && !globalThis.LFilterDetector) {
       } else if (key === "researchConcurrency") {
         if (!D.validResearchConcurrency(value)) problem("INVALID");
         clean[key] = value;
+      } else if (key === "xBlacklistAction") {
+        if (!D.validXBlacklistAction(value)) problem("INVALID");
+        clean[key] = value;
       } else if (!D.RULE_FIELDS.includes(key)) {
         if (!bool(value)) problem("INVALID");
         clean[key] = value;
@@ -550,6 +584,7 @@ if (typeof importScripts === "function" && !globalThis.LFilterDetector) {
     return {
       rev: local.rev, settingsRev: local.settingsRev, settings: publicSettings,
       ...(site ? {} : { hasApiKey: Boolean(youtubeApiKey), diagnostics: [...diagnostics.values()], settingsFailure,
+        badgeStatus: badgeStatus(),
         hostPermissionsMissing, youtubeNames: local.youtubeNames, onceYoutubeNames: session.youtubeNames }),
       white: take(local.white), black: take(local.black), once: take(session.once)
     };
@@ -566,13 +601,89 @@ if (typeof importScripts === "function" && !globalThis.LFilterDetector) {
     try { await W.runtime.sendMessage(message); } catch { /* ポップアップ未表示 */ }
   }
 
+  function xActionEnabled(settings) {
+    return D.enabled(settings, "x") &&
+      (settings.xBlacklistAction === "mute" || settings.xBlacklistAction === "block");
+  }
+
+  async function activeXActionView(preferredTabId = null) {
+    try {
+      if (Number.isInteger(preferredTabId) && typeof W.tabs?.get === "function") {
+        const tab = await W.tabs.get(preferredTabId);
+        return D.siteFor(tab?.url) === "x" ? { tabId: tab.id, url: tab.url } : null;
+      }
+      const [tab] = await W.tabs.query({ active: true, lastFocusedWindow: true });
+      return D.siteFor(tab?.url) === "x" ? { tabId: tab.id, url: tab.url } : null;
+    } catch {
+      return null;
+    }
+  }
+
+  const X_ACTION_TTL = 8000;
+  const X_AUTO_ACTION_TTL = 30000;
+  const AUTO_X_ACTION_WINDOW = 60 * 60 * 1000;
+  const AUTO_X_ACTION_MAX = 20;
+
+  async function allowAutoXAction() {
+    const now = Date.now();
+    try {
+      const { autoXActionLog = [] } = await W.storage.session.get("autoXActionLog");
+      const recent = (Array.isArray(autoXActionLog) ? autoXActionLog : [])
+        .filter(t => Number.isFinite(t) && now - t < AUTO_X_ACTION_WINDOW && t <= now);
+      if (recent.length >= AUTO_X_ACTION_MAX) {
+        await W.storage.session.set({ autoXActionLog: recent });
+        return false;
+      }
+      recent.push(now);
+      await W.storage.session.set({ autoXActionLog: recent });
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
+  async function sendXBlacklistAction(local, handle, view, auto = false, allowed = true) {
+    if (!xActionEnabled(local.settings) || !Number.isInteger(view?.tabId) ||
+        D.siteFor(view.url) !== "x" || D.listKey("x", handle) !== handle ||
+        !has(local.black.x, handle)) return;
+
+    const options = view.documentId ? { documentId: view.documentId } : { frameId: 0 };
+    if (!allowed) {
+      try {
+        await W.tabs.sendMessage(view.tabId, {
+          type: "xBlacklistActionSkipped",
+          handle,
+          url: view.url,
+          action: local.settings.xBlacklistAction
+        }, options);
+      } catch {
+        // 通知不能時は見送る。
+      }
+      return;
+    }
+    try {
+      await W.tabs.sendMessage(view.tabId, {
+        type: "xBlacklistAction",
+        rev: local.rev,
+        timestamp: local.black.x[handle],
+        action: local.settings.xBlacklistAction,
+        expires: Date.now() + (auto ? X_AUTO_ACTION_TTL : X_ACTION_TTL),
+        handle,
+        url: view.url,
+        id: auto ? null : (view.id ?? null),
+        auto
+      }, options);
+    } catch {
+      // 保存は完了済み。アカウント操作だけを見送り、再送しない。
+    }
+  }
+
   async function badge(text) {
     try { await W.action?.setBadgeText?.({ text }); } catch { /* 補助通知 */ }
   }
 
   async function updateBadge() {
-    const kind = settingsFailure ? "error" : Object.values(circuits).some((time) => time > Date.now()) ? "circuit" :
-      diagnostics.size ? "dom" : null;
+    const { kind } = badgeStatus();
     const color = { error: "#9e2f38", circuit: "#b65117", dom: "#89620e" }[kind] || "#264953";
     try {
       if (globalThis.OffscreenCanvas) {
@@ -736,6 +847,435 @@ if (typeof importScripts === "function" && !globalThis.LFilterDetector) {
     return matches ? result : { verified: null, reason: null };
   }
 
+  function parseHttpUrl(value) {
+    if (typeof value !== "string") return null;
+    try {
+      const u = new URL(value);
+      return u.protocol === "https:" || u.protocol === "http:" ? u : null;
+    } catch {
+      return null;
+    }
+  }
+
+  function xActionUrl(site, payload, sender) {
+    const tabUrl = sender.tab?.url;
+    const tabMatchesSite = typeof tabUrl === "string" && D.siteFor(tabUrl) === site;
+    const fallback = tabMatchesSite ? tabUrl : sender.url;
+
+    const raw = payload.url;
+    if (typeof raw !== "string" || raw.length > D.LIMIT.url) return fallback;
+
+    const u = parseHttpUrl(raw);
+    if (!u || u.href !== raw || u.username || u.password || D.siteFor(u.href) !== site) {
+      return fallback;
+    }
+
+    const senderOrigin = parseHttpUrl(sender.url)?.origin;
+    return senderOrigin && u.origin === senderOrigin ? u.href : fallback;
+  }
+
+  const X_FOLLOWING_BATCH_LIMIT = D.LIMIT.followingBatchLimit;
+  const X_FOLLOWING_WHITE_LIMIT = 10000;
+
+  async function addXFollowingWhitelistBatch(state, site, payload, sender) {
+    if (site !== "x" || !sender?.tab || sender.frameId !== 0) problem("FORBIDDEN");
+    if (!D.record(payload)) problem("INVALID");
+    const { owner, url, keys } = payload;
+    if (typeof owner !== "string" || owner.length > 15 ||
+        D.listKey("x", owner) !== owner || !D.validKey("x", owner) ||
+        typeof url !== "string" || url.length > D.LIMIT.url ||
+        !Array.isArray(keys) || keys.length < 1 || keys.length > X_FOLLOWING_BATCH_LIMIT) {
+      problem("INVALID");
+    }
+
+    const parsedUrl = parseHttpUrl(url);
+    const senderOrigin = (typeof sender.origin === "string" && sender.origin !== "null")
+      ? sender.origin : parseHttpUrl(sender.url)?.origin;
+    const tabUrl = sender.tab.url;
+    const tabOrigin = typeof tabUrl === "string" ? parseHttpUrl(tabUrl)?.origin : undefined;
+    if (!parsedUrl || parsedUrl.href !== url || parsedUrl.username || parsedUrl.password ||
+        !senderOrigin || parsedUrl.origin !== senderOrigin ||
+        (tabUrl !== undefined && tabOrigin !== senderOrigin) ||
+        D.parseXFollowingUrl(parsedUrl.href) !== owner) {
+      problem("INVALID");
+    }
+
+    for (const key of keys) {
+      if (typeof key !== "string" || key.length > 15 ||
+          D.listKey("x", key) !== key || !D.validKey("x", key)) {
+        problem("INVALID");
+      }
+    }
+
+    const { local } = state;
+    if (!D.xWhitelistFollowingEnabled(local.settings)) {
+      return {
+        ...snapshot(state, "x"), disabled: true,
+        addedKeys: [], alreadyWhiteKeys: [], protectedBlackKeys: [], limitSkippedKeys: []
+      };
+    }
+
+    const uniqueKeys = [...new Set(keys)];
+    const addedKeys = [];
+    const alreadyWhiteKeys = [];
+    const protectedBlackKeys = [];
+    const limitSkippedKeys = [];
+    let whiteCount = Object.keys(local.white.x).length;
+
+    for (const key of uniqueKeys) {
+      if (has(local.white.x, key)) {
+        alreadyWhiteKeys.push(key);
+      } else if (has(local.black.x, key)) {
+        protectedBlackKeys.push(key);
+      } else if (whiteCount + addedKeys.length >= X_FOLLOWING_WHITE_LIMIT) {
+        limitSkippedKeys.push(key);
+      } else {
+        addedKeys.push(key);
+      }
+    }
+
+    if (!addedKeys.length) {
+      return {
+        ...snapshot(state, "x"), disabled: false,
+        addedKeys, alreadyWhiteKeys, protectedBlackKeys, limitSkippedKeys
+      };
+    }
+
+    const next = { ...local, rev: local.rev + 1, white: clone(local.white) };
+    const ts = Date.now();
+    for (const key of addedKeys) next.white.x[key] = ts;
+    const saved = await commit(state, next, "x", null);
+    try { await notify("x", saved.local.rev, false); } catch {}
+    return {
+      ...snapshot(saved, "x"), disabled: false,
+      addedKeys, alreadyWhiteKeys, protectedBlackKeys, limitSkippedKeys
+    };
+  }
+
+  const YOUTUBE_SUBSCRIBED_TIMEOUT = 20000;
+  const YOUTUBE_SUBSCRIBED_MAX_ACTIVE = 2;
+  const YOUTUBE_CHANNEL_CACHE_LIMIT = 1000;
+  const YOUTUBE_CHANNEL_CACHE_TTL = 3600000;
+  const YOUTUBE_LEGACY_DELETE_MAX_AGE = 300000;
+  const YOUTUBE_WHITE_LIMIT = 10000;
+  const youtubeChannelCache = new Map();
+  const youtubeChannelInflight = new Map();
+  let youtubeBatchActive = 0;
+
+  function fetchYoutubeChannelDetails(key, acquirer) {
+    let inflight = youtubeChannelInflight.get(key);
+    if (!inflight) {
+      inflight = Promise.resolve().then(() => acquirer.channelDetails(key))
+        .finally(() => youtubeChannelInflight.delete(key));
+      youtubeChannelInflight.set(key, inflight);
+    }
+    return inflight;
+  }
+
+  function cacheYoutubeDetails(entry) {
+    const now = Date.now();
+    for (const [k, v] of youtubeChannelCache) {
+      if (now - v.at >= YOUTUBE_CHANNEL_CACHE_TTL) youtubeChannelCache.delete(k);
+    }
+    for (const key of entry.keys) {
+      youtubeChannelCache.delete(key);
+      youtubeChannelCache.set(key, entry);
+    }
+    while (youtubeChannelCache.size > YOUTUBE_CHANNEL_CACHE_LIMIT) {
+      youtubeChannelCache.delete(youtubeChannelCache.keys().next().value);
+    }
+  }
+
+  function isResolvedYoutubeEntry(entry) {
+    return Boolean(entry && typeof entry.channelKey === "string" &&
+      Array.isArray(entry.keys) && entry.keys.length > 0);
+  }
+
+  function validateYoutubeSubscribedRequest(payload, role) {
+    const sender = role?.sender;
+    if (role?.site !== "youtube" || !sender?.tab || sender.frameId !== 0) problem("FORBIDDEN");
+    if (!D.record(payload) || typeof payload.url !== "string" ||
+        !D.parseYoutubeChannelFeedUrl(payload.url) ||
+        typeof payload.sessionId !== "string" || !/^[A-Za-z0-9_-]{8,64}$/.test(payload.sessionId) ||
+        !Array.isArray(payload.items) ||
+        payload.items.length < 1 || payload.items.length > D.LIMIT.youtubeChannelBatchLimit) {
+      problem("INVALID");
+    }
+    const senderOrigin = (typeof sender.origin === "string" && sender.origin !== "null")
+      ? sender.origin : parseHttpUrl(sender.url)?.origin;
+    const tabUrl = sender.tab.url;
+    const tabOrigin = typeof tabUrl === "string" ? parseHttpUrl(tabUrl)?.origin : undefined;
+    if (senderOrigin !== "https://www.youtube.com" ||
+        (tabUrl !== undefined && tabOrigin !== "https://www.youtube.com")) {
+      problem("INVALID");
+    }
+    for (const item of payload.items) {
+      if (!D.record(item) || !Array.isArray(item.keys) ||
+          item.keys.length < 1 || item.keys.length > 2 ||
+          item.keys.some(k => typeof k !== "string" || !D.creatorKeys("youtube", [k]).length)) {
+        problem("INVALID");
+      }
+      const normalized = D.creatorKeys("youtube", item.keys);
+      if (normalized.length !== item.keys.length ||
+          normalized.some((k, idx) => k !== item.keys[idx])) {
+        problem("INVALID");
+      }
+    }
+  }
+
+  async function verifyLiveYoutubeChannelsTab(sender, payload) {
+    if (typeof W.tabs?.get !== "function" || typeof W.tabs?.sendMessage !== "function") return false;
+    let tab;
+    try {
+      tab = await W.tabs.get(sender.tab.id);
+    } catch {
+      return false;
+    }
+    if (!tab?.url || !D.parseYoutubeChannelFeedUrl(tab.url)) return false;
+    try {
+      const opt = sender.documentId ? { documentId: sender.documentId } : { frameId: 0 };
+      const ack = await withTimeout(W.tabs.sendMessage(sender.tab.id, {
+        type: "verifyYoutubeChannelsSession", sessionId: payload.sessionId, url: payload.url
+      }, opt), 1500);
+      if (ack?.valid !== true) return false;
+    } catch {
+      return false;
+    }
+    return true;
+  }
+
+  async function resolveYoutubeChannelKey(key, acquirer, deadline) {
+    const cached = youtubeChannelCache.get(key);
+    if (cached && Date.now() - cached.at < YOUTUBE_CHANNEL_CACHE_TTL) {
+      return cached;
+    }
+    if ((circuits.youtube_html || 0) > Date.now()) return { circuitOpen: true };
+    const remaining = deadline - Date.now();
+    if (remaining <= 200) return { expired: true };
+    try {
+      const details = await deadlineStep(remaining)(fetchYoutubeChannelDetails(key, acquirer));
+      if (!details) {
+        if ((circuits.youtube_html || 0) > Date.now()) return { circuitOpen: true };
+        return null;
+      }
+      const keys = D.creatorKeys("youtube", Array.isArray(details.keys) ? details.keys : []);
+      const channelKey = D.blacklistKey("youtube", keys);
+      if (!channelKey || !keys.includes(key)) return null;
+      const entry = {
+        channelKey,
+        keys,
+        name: D.channelName(details.name),
+        at: Date.now()
+      };
+      cacheYoutubeDetails(entry);
+      return entry;
+    } catch {
+      if ((circuits.youtube_html || 0) > Date.now()) return { circuitOpen: true };
+      return { failed: true, expired: Date.now() >= deadline };
+    }
+  }
+
+  async function prepareYoutubeSubscribedBatch(payload, role) {
+    validateYoutubeSubscribedRequest(payload, role);
+    const pre = await restore();
+    if (!D.youtubeWhitelistChannelsEnabled(pre.local.settings)) {
+      return { earlyDisabled: true, resolved: [], unresolvedKeys: [], retryableKeys: [] };
+    }
+    if (!(await hostAccess())) problem("HOST_PERMISSIONS_MISSING");
+    if (!(await verifyLiveYoutubeChannelsTab(role.sender, payload))) problem("STALE");
+    await initCircuits();
+    if ((circuits.youtube_html || 0) > Date.now()) {
+      const keys = payload.items.map(i => i.keys[0]);
+      return {
+        circuitOpen: true,
+        retryAt: circuits.youtube_html,
+        resolved: [],
+        unresolvedKeys: keys,
+        retryableKeys: keys
+      };
+    }
+    if (youtubeBatchActive >= YOUTUBE_SUBSCRIBED_MAX_ACTIVE) problem("RETRY_LATER");
+    youtubeBatchActive++;
+    try {
+      const acquirer = await getAcquisition();
+      const deadline = Date.now() + YOUTUBE_SUBSCRIBED_TIMEOUT;
+      const resolved = [];
+      const unresolvedKeys = [];
+      const retryableKeys = [];
+      let expired = false;
+
+      const settled = await Promise.allSettled(payload.items.map(async (item) => {
+        const idKey = item.keys.find(k => k.startsWith("/channel/"));
+        const handleKey = item.keys.find(k => k.startsWith("/@"));
+        const primaryKey = idKey || handleKey;
+        const primary = await resolveYoutubeChannelKey(primaryKey, acquirer, deadline);
+        if (!isResolvedYoutubeEntry(primary)) {
+          return {
+            ok: false, key: primaryKey,
+            expired: Boolean(primary?.expired),
+            transient: Boolean(primary?.failed || primary?.expired || primary?.circuitOpen)
+          };
+        }
+        let spellings = primary.keys;
+        let resolvedAt = primary.at;
+        if (idKey && handleKey && !primary.keys.includes(handleKey)) {
+          const secondary = await resolveYoutubeChannelKey(handleKey, acquirer, deadline);
+          if (!isResolvedYoutubeEntry(secondary) || secondary.channelKey !== primary.channelKey) {
+            return {
+              ok: false, key: primaryKey,
+              expired: Boolean(secondary?.expired),
+              transient: Boolean(!secondary || secondary.failed || secondary.expired || secondary.circuitOpen)
+            };
+          }
+          spellings = [...new Set([...primary.keys, ...secondary.keys])];
+          resolvedAt = Math.min(primary.at, secondary.at);
+        }
+        return {
+          ok: true,
+          entry: {
+            channelKey: primary.channelKey,
+            spellings,
+            resolvedAt,
+            name: primary.name || D.channelName(item.name)
+          }
+        };
+      }));
+
+      settled.forEach((result, idx) => {
+        if (result.status === "fulfilled" && result.value.ok) {
+          resolved.push(result.value.entry);
+          return;
+        }
+        if (result.status === "fulfilled") {
+          unresolvedKeys.push(result.value.key);
+          if (result.value.expired) expired = true;
+          if (result.value.transient) retryableKeys.push(result.value.key);
+          return;
+        }
+        const key = payload.items[idx].keys[0];
+        unresolvedKeys.push(key);
+        retryableKeys.push(key);
+      });
+
+      return {
+        resolved,
+        unresolvedKeys,
+        retryableKeys,
+        expired,
+        circuitOpen: (circuits.youtube_html || 0) > Date.now(),
+        retryAt: circuits.youtube_html || 0
+      };
+    } finally {
+      youtubeBatchActive--;
+    }
+  }
+
+  async function commitYoutubeSubscribedBatch(state, site, payload, sender, resolvedInfo) {
+    validateYoutubeSubscribedRequest(payload, { site, sender });
+    const { local } = state;
+    if (!D.youtubeWhitelistChannelsEnabled(local.settings)) {
+      return {
+        ...snapshot(state, "youtube"), disabled: true,
+        addedKeys: [], normalizedKeys: [], alreadyWhiteKeys: [],
+        protectedBlackKeys: [], limitSkippedKeys: [], unresolvedKeys: [], retryableKeys: []
+      };
+    }
+    if (resolvedInfo?.earlyDisabled) {
+      const keys = payload.items.map(i => i.keys[0]);
+      return {
+        ...snapshot(state, "youtube"), disabled: false,
+        addedKeys: [], normalizedKeys: [], alreadyWhiteKeys: [],
+        protectedBlackKeys: [], limitSkippedKeys: [],
+        unresolvedKeys: keys, retryableKeys: keys
+      };
+    }
+
+    const added = [];
+    const normalized = [];
+    const alreadyWhiteKeys = [];
+    const protectedBlackKeys = [];
+    const limitSkippedKeys = [];
+    const seenCanonical = new Set();
+    const deletedLegacy = new Set();
+    const whiteCount = Object.keys(local.white.youtube).length;
+    let pendingNet = 0;
+
+    for (const item of resolvedInfo?.resolved || []) {
+      const { channelKey, spellings, name } = item || {};
+      if (typeof channelKey !== "string" || !Array.isArray(spellings) || !spellings.length) continue;
+      if (seenCanonical.has(channelKey)) continue;
+      seenCanonical.add(channelKey);
+      if (spellings.some(k => has(local.black.youtube, k))) {
+        protectedBlackKeys.push(channelKey);
+        continue;
+      }
+      const hasCanonical = has(local.white.youtube, channelKey);
+      const legacyWhite = spellings.filter(k => k !== channelKey && has(local.white.youtube, k));
+      if (hasCanonical && !legacyWhite.length) {
+        alreadyWhiteKeys.push(channelKey);
+      } else if (legacyWhite.length) {
+        const fresh = Number.isFinite(item.resolvedAt) &&
+          Date.now() - item.resolvedAt < YOUTUBE_LEGACY_DELETE_MAX_AGE;
+        const toDelete = fresh ? legacyWhite.filter(k => !deletedLegacy.has(k)) : [];
+        if (hasCanonical && !toDelete.length) {
+          alreadyWhiteKeys.push(channelKey);
+          continue;
+        }
+        const netDelta = (hasCanonical ? 0 : 1) - toDelete.length;
+        if (netDelta > 0 && whiteCount + pendingNet + netDelta > YOUTUBE_WHITE_LIMIT) {
+          limitSkippedKeys.push(channelKey);
+          continue;
+        }
+        for (const k of toDelete) deletedLegacy.add(k);
+        pendingNet += netDelta;
+        normalized.push({ channelKey, legacyWhite: toDelete, name });
+      } else if (whiteCount + pendingNet >= YOUTUBE_WHITE_LIMIT) {
+        limitSkippedKeys.push(channelKey);
+      } else {
+        pendingNet++;
+        added.push({ channelKey, name });
+      }
+    }
+
+    const baseExtra = {
+      disabled: false,
+      addedKeys: added.map(item => item.channelKey),
+      normalizedKeys: normalized.map(item => item.channelKey),
+      alreadyWhiteKeys,
+      protectedBlackKeys,
+      limitSkippedKeys,
+      unresolvedKeys: resolvedInfo?.unresolvedKeys || [],
+      retryableKeys: resolvedInfo?.retryableKeys || [],
+      circuitOpen: Boolean(resolvedInfo?.circuitOpen),
+      circuitRetryAt: resolvedInfo?.retryAt || 0
+    };
+
+    if (!added.length && !normalized.length) {
+      return { ...snapshot(state, "youtube"), ...baseExtra };
+    }
+
+    const next = {
+      ...local,
+      rev: local.rev + 1,
+      white: clone(local.white),
+      youtubeNames: clone(local.youtubeNames)
+    };
+    const ts = Date.now();
+    for (const { channelKey, name } of added) {
+      next.white.youtube[channelKey] = ts;
+      if (name) next.youtubeNames[channelKey] = name;
+    }
+    for (const { channelKey, legacyWhite, name } of normalized) {
+      for (const legacy of legacyWhite) delete next.white.youtube[legacy];
+      next.white.youtube[channelKey] ??= ts;
+      if (name && !next.youtubeNames[channelKey]) next.youtubeNames[channelKey] = name;
+    }
+    if (!(await verifyLiveYoutubeChannelsTab(sender, payload))) problem("STALE");
+    const saved = await commit(state, next, "youtube", null);
+    try { await notify("youtube", saved.local.rev, false); } catch {}
+    return { ...snapshot(saved, "youtube"), ...baseExtra };
+  }
+
   async function decide(state, site, payload, sender, channelInfo) {
     const { key: targetKey, choice, settingsRev, auto, proof, creatorKey } = payload;
     const key = choice === "black" ? creatorKey : targetKey;
@@ -770,8 +1310,18 @@ if (typeof importScripts === "function" && !globalThis.LFilterDetector) {
       if (name && choice === "once") session.youtubeNames[key] = name;
       if (name && choice !== "once") next.youtubeNames = { ...next.youtubeNames, [key]: name };
     }
+
+    const wasBlack = site === "x" && choice === "black" && has(state.local.black.x, key);
     const saved = await commit(state, next, site, key, session);
-    await notify(site, next.rev, needsSession);
+    await notify(site, saved.local.rev, needsSession);
+    if (site === "x" && choice === "black" && !wasBlack && Number.isInteger(sender.tab?.id)) {
+      const target = {
+        tabId: sender.tab.id, documentId: sender.documentId,
+        url: xActionUrl(site, payload, sender), id: payload.id
+      };
+      const allowed = !auto || await allowAutoXAction();
+      void sendXBlacklistAction(saved.local, key, target, auto, allowed).catch(() => {});
+    }
     return snapshot(saved, site);
   }
 
@@ -795,15 +1345,50 @@ if (typeof importScripts === "function" && !globalThis.LFilterDetector) {
     return snapshot(saved, null);
   }
 
-  async function saveList(state, { site, input, key, bucket }, channelInfo) {
-    const original = input === undefined ? key : D.listKey(site, input);
-    if (!D.canMoveListKey(site, original, bucket)) problem("INVALID");
-    const confirmed = site === "youtube" && channelInfo?.keys?.includes(original)
+  async function saveList(state, { site, input, key, bucket }, channelInfo, xView = null) {
+    if (!["white", "black"].includes(bucket)) problem("INVALID");
+    if (site === "youtube" && channelInfo?.error) problem(channelInfo.error);
+    const videoId = site === "youtube" && input !== undefined && !D.listKey(site, input)
+      ? D.youtubeVideoId(input) : null;
+    const keys = site === "youtube" && Array.isArray(channelInfo?.keys)
       ? D.creatorKeys(site, channelInfo.keys) : [];
+    let original;
+    if (videoId) {
+      original = D.blacklistKey("youtube", keys);
+      if (!original) problem("VIDEO_CHANNEL_UNRESOLVED");
+    } else {
+      original = input === undefined ? key : D.listKey(site, input);
+    }
+    if (!D.canMoveListKey(site, original, bucket)) problem("INVALID");
+    const confirmed = site === "youtube" && keys.includes(original) ? keys : [];
     const target = D.blacklistKey("youtube", confirmed) || original;
     const { local, session } = state;
     const spellings = [...new Set([target, original, ...confirmed])];
     const previous = current(state, site, target, spellings);
+    const listResult = previous === bucket ? "ALREADY" : previous ? "MOVED" : "ADDED";
+    const name = site === "youtube"
+      ? spellings.map((value) => local.youtubeNames[value] || session.youtubeNames[value]).find(Boolean) ||
+        (confirmed.length ? D.channelName(channelInfo.name) : "")
+      : "";
+    const result = {
+      moved: listResult === "MOVED",
+      listResult,
+      label: name || (site === "x" ? "@" + target :
+        site === "youtube" && target.startsWith("/@") ? target.slice(1) : target),
+      bucket,
+      partial: Boolean(site === "youtube" && channelInfo?.handleUnverified && [
+        bucket === "white" ? local.black.youtube : local.white.youtube,
+        session.once.youtube
+      ].some((table) => Object.keys(table).some((entry) => entry.startsWith("/@"))))
+    };
+    const alreadyCanonical = listResult === "ALREADY" &&
+      has(local[bucket][site], target) &&
+      (!name || local.youtubeNames[target] === name) &&
+      spellings.every((value) =>
+        !has(session.once[site], value) &&
+        ["white", "black"].every((other) =>
+          (other === bucket && value === target) || !has(local[other][site], value)));
+    if (alreadyCanonical) return { ...snapshot(state, null), ...result };
     const next = { ...local, rev: local.rev + 1, white: clone(local.white), black: clone(local.black) };
     const nextSession = spellings.some((value) => has(session.once[site], value)) ? clone(session) : session;
     for (const value of spellings) {
@@ -812,14 +1397,13 @@ if (typeof importScripts === "function" && !globalThis.LFilterDetector) {
       if (nextSession !== session) delete nextSession.once[site][value];
     }
     next[bucket][site][target] = Date.now();
-    if (site === "youtube") {
-      const name = spellings.map((value) => local.youtubeNames[value] || session.youtubeNames[value]).find(Boolean) ||
-        (confirmed.length ? D.channelName(channelInfo.name) : "");
-      if (name) next.youtubeNames = { ...next.youtubeNames, [target]: name };
-    }
+    if (name) next.youtubeNames = { ...next.youtubeNames, [target]: name };
     const saved = await commit(state, next, site, spellings.length === 1 ? target : null, nextSession);
     await notify(site, next.rev, nextSession !== session);
-    return { ...snapshot(saved, null), moved: Boolean(previous && previous !== bucket) };
+    if (site === "x" && bucket === "black" && listResult !== "ALREADY") {
+      await sendXBlacklistAction(next, target, xView);
+    }
+    return { ...snapshot(saved, null), ...result };
   }
 
   async function clearList(state, { bucket, site }) {
@@ -868,7 +1452,7 @@ if (typeof importScripts === "function" && !globalThis.LFilterDetector) {
   async function dispatch(message, role, channelInfo) {
     if (!REQUESTS.has(message.type) ||
         !D.record(message.payload)) problem("INVALID");
-    if (["applyDecision", "diagnostic"].includes(message.type) ? !role.site :
+    if (["applyDecision", "diagnostic", "addXFollowingWhitelistBatch", "addYoutubeSubscribedWhitelistBatch"].includes(message.type) ? !role.site :
         message.type !== "flushStorage" && !role.popup) problem("FORBIDDEN");
     if (role.popup) await checkHostPermissions();
     if (message.type === "checkHostPermissions") {
@@ -910,10 +1494,18 @@ if (typeof importScripts === "function" && !globalThis.LFilterDetector) {
       }
       case "applyDecision":
         return decide(state, role.site, message.payload, role.sender, channelInfo);
+      case "addXFollowingWhitelistBatch":
+        return addXFollowingWhitelistBatch(state, role.site, message.payload, role.sender);
+      case "addYoutubeSubscribedWhitelistBatch":
+        return commitYoutubeSubscribedBatch(state, role.site, message.payload, role.sender, channelInfo);
       case "removeDecision":
         return removeDecision(state, message.payload);
-      case "saveList":
-        return saveList(state, message.payload, channelInfo);
+      case "saveList": {
+        const { site, bucket, tabId } = message.payload;
+        const view = role.popup && site === "x" && bucket === "black" &&
+          xActionEnabled(state.local.settings) ? await activeXActionView(tabId) : null;
+        return saveList(state, message.payload, channelInfo, view);
+      }
       case "clearList":
         return clearList(state, message.payload);
       case "exportData": {
@@ -923,6 +1515,7 @@ if (typeof importScripts === "function" && !globalThis.LFilterDetector) {
       case "importData":
         return importData(state, message.payload);
       case "clearCache":
+        youtubeChannelCache.clear();
         if (verification) await verification.clear(); else await cache.clear();
         const cleared = { ...state.local, rev: state.local.rev + 1, settingsRev: state.local.settingsRev + 1 };
         const clearedState = await commit(state, cleared);
@@ -941,6 +1534,7 @@ if (typeof importScripts === "function" && !globalThis.LFilterDetector) {
       }
       case "reset": {
         const { local } = state;
+        youtubeChannelCache.clear();
         const settings = { ...local.settings, enabled: true, enableYoutube: true, enableX: true,
           enableNote: true, customDomains: [], customExcludedLinks: [], customKeywords: [] };
         if (verification) await verification.clear(); else await cache.clear();
@@ -961,13 +1555,100 @@ if (typeof importScripts === "function" && !globalThis.LFilterDetector) {
     return job;
   }
 
+  const CONTEXT_VIDEO_TIMEOUT = 15000;
+  const CONTEXT_NOTIFY_ID = "lfilter-context-result";
+  const YOUTUBE_ACCESS_ORIGINS = ["https://www.youtube.com/*"];
+  const TRANSIENT_VIDEO_REASONS = new Set(["queue_full", "circuit_open", "timeout", "network", "http_error"]);
+
+  async function hostAccess() {
+    if (typeof W.permissions?.contains !== "function") return true;
+    try { return await W.permissions.contains({ origins: YOUTUBE_ACCESS_ORIGINS }); } catch { return false; }
+  }
+
+  function withTimeout(promise, ms) {
+    let timer;
+    return Promise.race([
+      promise,
+      new Promise((_, reject) => {
+        timer = setTimeout(() => reject(new Error("timeout")), ms);
+      })
+    ]).finally(() => clearTimeout(timer));
+  }
+
+  // youtube()・channelDetails() は signal を受け取らないため、タイムアウト時は待機のみを打ち切る。
+  function deadlineStep(ms) {
+    const end = Date.now() + ms;
+    return (promise) => {
+      const left = end - Date.now();
+      return left > 0 ? withTimeout(promise, left) : Promise.reject(new Error("timeout"));
+    };
+  }
+
+  async function prepareYouTubeVideoChannel(videoId) {
+    if (!(await hostAccess())) return { error: "HOST_PERMISSIONS_MISSING" };
+    const state = await restore();
+    const step = deadlineStep(CONTEXT_VIDEO_TIMEOUT);
+    try {
+      const acquirer = await getAcquisition();
+      const rows = await step(acquirer.youtube([videoId], { ...state.local.settings, checkComments: false }));
+      const row = Array.isArray(rows) ? rows.find((item) => item?.ids?.video === videoId) : null;
+      if (!row) return { error: "VIDEO_CHANNEL_UNRESOLVED" };
+      let keys = D.creatorKeys("youtube", Array.isArray(row.ids?.channelKeys) ? row.ids.channelKeys : []);
+      let name = D.channelName(row.ids?.displayName);
+      const channelKey = D.blacklistKey("youtube", keys);
+      if (channelKey) {
+        const hasHandles = [state.local.white, state.local.black, state.session.once]
+          .some((table) => Object.keys(table.youtube).some((entry) => entry.startsWith("/@")));
+        let handleUnverified = false;
+        if (hasHandles && !keys.some((entry) => entry.startsWith("/@"))) {
+          try {
+            const details = await step(acquirer.channelDetails(channelKey));
+            const extra = D.creatorKeys("youtube", Array.isArray(details?.keys) ? details.keys : []);
+            if (extra.includes(channelKey)) {
+              keys = [...new Set([...keys, ...extra])];
+              name ||= D.channelName(details.name);
+            } else {
+              handleUnverified = true;
+            }
+          } catch {
+            handleUnverified = true;
+          }
+        }
+        return { keys, name, handleUnverified };
+      }
+      const handle = keys.find((value) => value.startsWith("/@"));
+      if (!handle) {
+        return {
+          error: TRANSIENT_VIDEO_REASONS.has(row.reason) ? "RETRY_LATER" : "VIDEO_CHANNEL_UNRESOLVED"
+        };
+      }
+      const details = await step(acquirer.channelDetails(handle));
+      const resolved = D.creatorKeys("youtube", Array.isArray(details?.keys) ? details.keys : []);
+      if (!resolved.includes(handle) || !D.blacklistKey("youtube", resolved)) {
+        return { error: "VIDEO_CHANNEL_UNRESOLVED" };
+      }
+      return { keys: resolved, name: D.channelName(details.name) || name };
+    } catch (error) {
+      return {
+        error: TRANSIENT_VIDEO_REASONS.has(error?.message) ? "RETRY_LATER" : "VIDEO_CHANNEL_UNRESOLVED"
+      };
+    }
+  }
+
   async function prepareChannel(message, role) {
     const payload = message.payload;
+    if (message.type === "addYoutubeSubscribedWhitelistBatch") {
+      return prepareYoutubeSubscribedBatch(payload, role);
+    }
     if (!D.record(payload)) return null;
     let key;
     if (message.type === "saveList" && role.popup && payload.site === "youtube" &&
         ["white", "black"].includes(payload.bucket)) {
       key = payload.input === undefined ? payload.key : D.listKey("youtube", payload.input);
+      if (!key && payload.input !== undefined) {
+        const videoId = D.youtubeVideoId(payload.input);
+        if (videoId) return prepareYouTubeVideoChannel(videoId);
+      }
     } else if (message.type === "applyDecision" && role.site === "youtube" && payload.auto === false &&
         BUCKETS.includes(payload.choice) && D.validKey("youtube", payload.key) && !D.channelName(payload.channelName)) {
       const { verified } = await verifiedDecision(payload, role.sender);
@@ -977,7 +1658,10 @@ if (typeof importScripts === "function" && !globalThis.LFilterDetector) {
     const state = await restore();
     const existing = state.local.youtubeNames[key] || state.session.youtubeNames[key];
     if (existing && !key.startsWith("/@")) return { name: existing, keys: [key] };
-    return (await getAcquisition()).channelDetails(key);
+    return deadlineStep(CONTEXT_VIDEO_TIMEOUT)((await getAcquisition()).channelDetails(key)).catch((error) => {
+      if (error?.message === "timeout") return null;
+      throw error;
+    });
   }
 
   W.runtime.onMessage.addListener((message, sender, respond) => {
@@ -993,7 +1677,7 @@ if (typeof importScripts === "function" && !globalThis.LFilterDetector) {
     }
     const onError = async (error) => {
       const code = error?.code || "FAILED";
-      if (!["STALE", "INVALID", "INVALID_RULE", "FORBIDDEN"].includes(code)) log(code);
+      if (!["STALE", "INVALID", "INVALID_RULE", "FORBIDDEN", "VIDEO_CHANNEL_UNRESOLVED", "RETRY_LATER", "HOST_PERMISSIONS_MISSING"].includes(code)) log(code);
       if (role.popup && ["patchSettings", "editRule", "importData", "reset"].includes(message.type) &&
           ["SAVE_FAILED", "RECOVERY_REQUIRED", "NOT_READY"].includes(code)) {
         await setSettingsFailure(true);
@@ -1010,7 +1694,9 @@ if (typeof importScripts === "function" && !globalThis.LFilterDetector) {
     }), (error) => enqueue(() => onError(error)));
     return true;
   });
-  W.alarms.onAlarm.addListener(({ name }) => { if (name === "lfilter-circuit") void initCircuits().then(scheduleCircuitAlert); });
+  W.alarms.onAlarm.addListener(({ name }) => {
+    if (name === "lfilter-circuit") void initCircuits().then(() => { scheduleCircuitAlert(); notifyBadgeStatus(); });
+  });
   W.tabs.onRemoved.addListener((id) => { void dropDiagnostics(id); });
   W.tabs.onUpdated?.addListener((id, change) => {
     if (change.status === "loading") void dropDiagnostics(id);
@@ -1064,39 +1750,99 @@ if (typeof importScripts === "function" && !globalThis.LFilterDetector) {
     observedSlot(details)?.finish(false);
   }, redirectFilter);
 
-  W.permissions?.onAdded?.addListener(() => { void checkHostPermissions(); });
+  W.permissions?.onAdded?.addListener(() => {
+    void checkHostPermissions();
+    void hostAccess().then(async (allowed) => {
+      if (!allowed) return;
+      try {
+        const tabs = await W.tabs.query({});
+        await Promise.allSettled(tabs.filter((tab) => Number.isInteger(tab.id)).map((tab) =>
+          W.tabs.sendMessage(tab.id, { type: "hostPermissionsGranted" }, { frameId: 0 })));
+      } catch {}
+    });
+  });
   W.permissions?.onRemoved?.addListener(() => { void checkHostPermissions(); });
   void checkHostPermissions();
 
-  W.runtime.onInstalled.addListener(() => {
-    for (const [bucket, title] of [["black", "LFilter で非表示にする"], ["white", "LFilter で常に許可する"]]) {
-      W.contextMenus.create({ id: `lf-${bucket}`, title, contexts: ["link"],
-        targetUrlPatterns: ["*://*.youtube.com/*", "*://*.x.com/*", "*://*.twitter.com/*", "*://note.com/*"] },
-        () => { void W.runtime.lastError; });
+  async function showContextListResult(tab, code, label, options) {
+    const text = D.contextListText(code, label, options);
+    if (!text) return;
+    const message = {
+      type: "contextListResult",
+      code,
+      label,
+      ...(options?.bucket ? { bucket: options.bucket } : {}),
+      ...(options?.partial ? { partial: true } : {})
+    };
+    if (Number.isInteger(tab?.id) && tab.id >= 0) {
+      try {
+        const reply = await W.tabs.sendMessage(tab.id, message, { frameId: 0 });
+        if (reply?.shown === true) return;
+      } catch {
+        // 未注入のタブ、閉じたタブなどは OS 通知へ回す。
+      }
     }
+    try {
+      if (typeof W.notifications?.create !== "function") {
+        log("CONTEXT_NOTIFICATION_UNAVAILABLE");
+        return;
+      }
+      await W.notifications.create(CONTEXT_NOTIFY_ID, {
+        type: "basic",
+        iconUrl: W.runtime.getURL("icon-32.png"),
+        title: "LFilter",
+        message: text
+      });
+    } catch {
+      log("CONTEXT_NOTIFICATION_FAILED");
+    }
+  }
+
+  W.runtime.onInstalled.addListener(() => {
+    void (async () => {
+      await W.contextMenus.removeAll?.();
+      const targetUrlPatterns = [
+        "*://*.youtube.com/*", "*://youtu.be/*",
+        "*://*.x.com/*", "*://*.twitter.com/*", "*://note.com/*"
+      ];
+      for (const [bucket, title] of [["black", "LFilter で非表示にする"], ["white", "LFilter で常に許可する"]]) {
+        const options = { id: `lf-${bucket}`, title, contexts: ["link"], targetUrlPatterns };
+        W.contextMenus.create(options, () => {
+          if (W.runtime.lastError) log("CONTEXT_MENU_CREATE_FAILED");
+        });
+      }
+    })().catch(() => log("CONTEXT_MENU_INSTALL_FAILED"));
   });
+
   W.contextMenus.onClicked.addListener((info, tab) => {
     if (!["lf-black", "lf-white"].includes(info.menuItemId)) return;
-    const sendToTab = async (message) => {
-      if (!Number.isInteger(tab?.id)) return;
-      try { await W.tabs.sendMessage(tab.id, message, { frameId: 0 }); }
-      catch { /* 対象外のページには content script がいない。 */ }
-    };
-    const fail = (code) => {
-      log("CONTEXT_SAVE_FAILED");
-      return sendToTab({ type: "contextListFailed", code: code === "INVALID" ? "INVALID" : "SAVE_FAILED" });
-    };
-    const input = info.linkUrl;
-    const site = D.siteFor(input);
-    if (!site || !D.listKey(site, input)) {
-      void fail("INVALID");
-      return;
-    }
-    const payload = { site, input, bucket: info.menuItemId.slice(3) };
-    void prepareChannel({ type: "saveList", payload }, { popup: true }).then((channelInfo) =>
-      enqueue(async () => saveList(await restore(), payload, channelInfo))).then((result) => {
-      if (result.moved) return sendToTab({ type: "contextListMoved" });
-    }, (error) => fail(error?.code));
+    void (async () => {
+      const input = info.linkUrl;
+      const videoId = D.youtubeVideoId(input);
+      const site = videoId ? "youtube" : D.siteFor(input);
+      if (!site || (!videoId && !D.listKey(site, input))) {
+        log("CONTEXT_INVALID");
+        await showContextListResult(tab, "INVALID");
+        return;
+      }
+      const payload = { site, input, bucket: info.menuItemId.slice(3) };
+      let result;
+      try {
+        const channelInfo = await prepareChannel({ type: "saveList", payload }, { popup: true });
+        const view = site === "x" ? { tabId: tab?.id, url: tab?.url } : null;
+        result = await enqueue(async () => saveList(await restore(), payload, channelInfo, view));
+      } catch (error) {
+        const code = ["INVALID", "VIDEO_CHANNEL_UNRESOLVED", "RETRY_LATER", "HOST_PERMISSIONS_MISSING"]
+          .includes(error?.code) ? error.code : "SAVE_FAILED";
+        log(code === "INVALID" ? "CONTEXT_INVALID" : code === "SAVE_FAILED" ? "CONTEXT_SAVE_FAILED" : code);
+        await showContextListResult(tab, code);
+        return;
+      }
+      await showContextListResult(tab, result.listResult, result.label, {
+        bucket: result.bucket,
+        partial: result.partial
+      });
+    })().catch(() => log("CONTEXT_ACTION_FAILED"));
   });
 
   void initCircuits();

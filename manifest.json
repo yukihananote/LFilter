@@ -1,10 +1,13 @@
 {
   "manifest_version": 3,
   "name": "LFilter",
-  "version": "0.4.28",
+  "version": "0.4.46",
   "icons": { "32": "icon-32.png" },
   "description": "YouTube・X・noteのLINE登録などへの誘導を検出します。",
-  "permissions": ["storage", "alarms", "contextMenus", "webRequest"],
+  "content_security_policy": {
+    "extension_pages": "script-src 'self' 'wasm-unsafe-eval'; object-src 'self';"
+  },
+  "permissions": ["storage", "alarms", "contextMenus", "webRequest", "notifications", "activeTab"],
   "host_permissions": [
     "http://*/*", "https://*/*"
   ],
@@ -38,7 +41,7 @@
         "*://*.twitter.com/*",
         "*://note.com/*"
       ],
-      "js": ["detector.js", "diagnostics.js", "youtube-feedback.js", "content.js"],
+      "js": ["detector.js", "diagnostics.js", "youtube-feedback.js", "x-feedback.js", "content.js"],
       "css": ["styles.css"],
       "run_at": "document_idle"
     }
