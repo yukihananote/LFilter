@@ -57,6 +57,8 @@
   let scanFrame = 0;
   let toast = null;
   let toastTimer = 0;
+  let toastSeq = 0;
+  let toastToken = 0;
   let contextInvalidated = false;
   let lastApiToast = 0;
   let youtubeNavigating = false;
@@ -94,6 +96,7 @@
   let xActionTimer = 0;
   let xFallbackTimer = 0;
   let manualXTimer = 0;
+  let manualXToastToken = 0;
   let manualXEpoch = 0;
   let manualXUrl = location.href;
   let autoToastUntil = 0;
@@ -189,6 +192,13 @@
     manualXEpoch++;
     clearTimeout(manualXTimer);
     manualXTimer = 0;
+    if (manualXToastToken && toastToken === manualXToastToken) {
+      clearTimeout(toastTimer);
+      toastTimer = 0;
+      toastToken = 0;
+      toast?.remove();
+    }
+    manualXToastToken = 0;
     autoToastUntil = 0;
     manualXNotices.clear();
   }
@@ -197,6 +207,9 @@
     if (manualXUrl === location.href) return;
     manualXUrl = location.href;
     clearManualXNotices();
+    if (!xActionPageAway && !document.hidden && route === routeKey()) {
+      armXFallbackFlush();
+    }
   }
 
   function pruneManualXNotices(now = Date.now()) {
@@ -224,9 +237,11 @@
     }
     const [rev, notice] = next.value;
     if (!showToast(manualXText(notice), null, false)) return;
+    manualXToastToken = toastToken;
     manualXNotices.delete(rev);
     manualXTimer = setTimeout(() => {
       manualXTimer = 0;
+      manualXToastToken = 0;
       flushManualXNotices();
     }, X_MANUAL_TOAST_MS);
   }
@@ -332,8 +347,17 @@
     for (const [seenRev, until] of seenXActions) {
       if (until <= now) seenXActions.delete(seenRev);
     }
+    const retainedManualRevs = new Set();
+    for (const pendingJob of pendingXActions.values()) {
+      if (!pendingJob.auto) retainedManualRevs.add(pendingJob.rev);
+    }
+    if (activeXAction && !activeXAction.auto) {
+      retainedManualRevs.add(activeXAction.rev);
+    }
     for (const [seenRev, record] of manualXRevs) {
-      if (record.until <= now) manualXRevs.delete(seenRev);
+      if (record.until <= now && !retainedManualRevs.has(seenRev)) {
+        manualXRevs.delete(seenRev);
+      }
     }
     if (seenXActions.has(rev) || manualXRevs.has(rev) || pendingXActions.get(handle)?.rev >= rev ||
         (activeXAction?.handle === handle && activeXAction.rev >= rev)) return;
@@ -857,6 +881,7 @@
   const YOUTUBE_CHANNEL_RETRY_LIMIT = 1;
   let youtubeChannelSession = null;
   let nextYoutubeChannelSessionId = 1;
+  let youtubeHostGrantEpoch = 0;
 
   function resetYoutubeChannelsWhitelist() {
     if (!youtubeChannelSession) return;
@@ -907,9 +932,9 @@
     return youtubeChannelSession;
   }
 
-  function youtubeChannelsContext(cache = null) {
+  function youtubeChannelsContext(cache = null, { allowHidden = false } = {}) {
     if (window.top !== window || SITE !== "youtube" || !ready || contextInvalidated ||
-        document.hidden || youtubeNavigating ||
+        (!allowHidden && document.hidden) || youtubeNavigating ||
         !D.youtubeWhitelistChannelsEnabled?.(state?.settings) ||
         !D.parseYoutubeChannelFeedUrl?.(location.href)) {
       return null;
@@ -1102,6 +1127,7 @@
     if (!session.pending.size) session.firstQueuedAt = 0;
     session.lastSentAt = Date.now();
     const sentGeneration = generation;
+    const sentGrantEpoch = youtubeHostGrantEpoch;
 
     let reply;
     try {
@@ -1189,21 +1215,31 @@
         return;
       }
       if (session.pending.size) {
-        scheduleYoutubeChannelFlush(session, reQueued ? 2000 * session.retryCount : null);
+        if (reQueued) {
+          const delay = 2000 * session.retryCount;
+          session.notBefore = Math.max(session.notBefore || 0, Date.now() + delay);
+          scheduleYoutubeChannelFlush(session, delay);
+        } else {
+          scheduleYoutubeChannelFlush(session);
+        }
       }
       return;
     }
 
     if (reply?.code === "HOST_PERMISSIONS_MISSING") {
+      for (const item of batch) {
+        if (!session.handled.has(item.key)) session.pending.set(item.key, item);
+      }
+      if (!session.firstQueuedAt && session.pending.size) session.firstQueuedAt = Date.now();
+      if (youtubeHostGrantEpoch !== sentGrantEpoch) {
+        if (!document.hidden && session.pending.size) scheduleYoutubeChannelFlush(session, 0);
+        return;
+      }
       if (!session.warnedHost) {
         session.warnedHost = true;
         showToast("YouTube へのアクセスが許可されていないため、チャンネル ID を確認できません。ポップアップから許可してください。");
       }
       session.waitingForHostPermission = true;
-      for (const item of batch) {
-        if (!session.handled.has(item.key)) session.pending.set(item.key, item);
-      }
-      if (!session.firstQueuedAt && session.pending.size) session.firstQueuedAt = Date.now();
       session.notBefore = Math.max(session.notBefore || 0, Date.now() + 30000);
       if (session.pending.size) scheduleYoutubeChannelFlush(session);
       return;
@@ -1228,7 +1264,9 @@
     if (!session.firstQueuedAt && session.pending.size) session.firstQueuedAt = Date.now();
     if (session.retryCount < YOUTUBE_CHANNEL_RETRY_LIMIT) {
       session.retryCount++;
-      scheduleYoutubeChannelFlush(session, 2000 * session.retryCount);
+      const delay = 2000 * session.retryCount;
+      session.notBefore = Math.max(session.notBefore || 0, Date.now() + delay);
+      scheduleYoutubeChannelFlush(session, delay);
     } else {
       if (!session.warnedSave) {
         session.warnedSave = true;
@@ -1314,7 +1352,12 @@
     if (toast.parentElement !== host) host.append(toast);
     toast.textContent = message;
     clearTimeout(toastTimer);
-    toastTimer = setTimeout(() => toast?.remove(), 4500);
+    toastToken = ++toastSeq;
+    toastTimer = setTimeout(() => {
+      toastTimer = 0;
+      toastToken = 0;
+      toast?.remove();
+    }, 4500);
     return true;
   }
 
@@ -1417,14 +1460,16 @@
           youtubeChannelSession &&
           youtubeChannelSession.id === message.sessionId &&
           message.url === location.href &&
-          youtubeChannelsContext() &&
+          youtubeChannelsContext(null, { allowHidden: true }) &&
           !contextInvalidated && !youtubeNavigating
-        )
+        ),
+        hidden: Boolean(document.hidden)
       });
       return false;
     }
     if (sender.id === W.runtime.id && !sender.tab &&
         message?.type === "hostPermissionsGranted") {
+      if (SITE === "youtube") youtubeHostGrantEpoch++;
       if (SITE === "youtube" && youtubeChannelSession?.waitingForHostPermission) {
         youtubeChannelSession.waitingForHostPermission = false;
         youtubeChannelSession.notBefore = 0;
@@ -2481,6 +2526,8 @@
       const players = [...document.querySelectorAll("ytd-watch-flexy[video-id],ytd-reel-video-renderer[is-active],ytd-reel-video-renderer[active]")]
         .filter((node) => notHiddenInTree(node, { ignoreOwn: true, cache }));
       const cards = youtubeCardNodes().filter((card) => notHiddenInTree(card, { ignoreOwn: true, cache }));
+      const cardSet = new Set(cards);
+      relevant = list.filter(item => !item.card || cardSet.has(item.node));
       found = new Set([...players, ...cards]).size;
       textual = players.length;
       anchor = [...document.querySelectorAll("#movie_player")].some((node) => notHiddenInTree(node, { ignoreOwn: true, cache })) ||

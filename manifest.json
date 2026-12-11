@@ -1,7 +1,7 @@
 {
   "manifest_version": 3,
   "name": "LFilter",
-  "version": "0.4.48",
+  "version": "0.4.49",
   "icons": { "32": "icon-32.png" },
   "description": "YouTube・X・noteのLINE登録などへの誘導を検出します。",
   "content_security_policy": {

@@ -1034,24 +1034,30 @@ if (typeof importScripts === "function" && !globalThis.LFilterDetector) {
   }
 
   async function verifyLiveYoutubeChannelsTab(sender, payload) {
-    if (typeof W.tabs?.get !== "function" || typeof W.tabs?.sendMessage !== "function") return false;
+    if (typeof W.tabs?.get !== "function" || typeof W.tabs?.sendMessage !== "function") return "stale";
     let tab;
     try {
       tab = await W.tabs.get(sender.tab.id);
     } catch {
-      return false;
+      return "stale";
     }
-    if (!tab?.url || !D.parseYoutubeChannelFeedUrl(tab.url)) return false;
+    if (!tab?.url || !D.parseYoutubeChannelFeedUrl(tab.url)) return "stale";
     try {
       const opt = sender.documentId ? { documentId: sender.documentId } : { frameId: 0 };
       const ack = await withTimeout(W.tabs.sendMessage(sender.tab.id, {
         type: "verifyYoutubeChannelsSession", sessionId: payload.sessionId, url: payload.url
       }, opt), 1500);
-      if (ack?.valid !== true) return false;
+      if (ack?.valid !== true) return "stale";
+      return ack.hidden === true ? "hidden" : "live";
     } catch {
-      return false;
+      return "stale";
     }
-    return true;
+  }
+
+  async function requireLiveYoutubeChannelsTab(sender, payload) {
+    const status = await verifyLiveYoutubeChannelsTab(sender, payload);
+    if (status === "hidden") problem("RETRY_LATER");
+    if (status !== "live") problem("STALE");
   }
 
   async function resolveYoutubeChannelKey(key, acquirer, deadline) {
@@ -1099,7 +1105,7 @@ if (typeof importScripts === "function" && !globalThis.LFilterDetector) {
       return { earlyDisabled: true, resolved: [], unresolvedKeys: [], retryableKeys: [] };
     }
     if (!(await hostAccess())) problem("HOST_PERMISSIONS_MISSING");
-    if (!(await verifyLiveYoutubeChannelsTab(role.sender, payload))) problem("STALE");
+    await requireLiveYoutubeChannelsTab(role.sender, payload);
     await initCircuits();
     if ((circuits.youtube_html || 0) > Date.now()) {
       const keys = payload.items.map(i => i.keys[0]);
@@ -1293,7 +1299,7 @@ if (typeof importScripts === "function" && !globalThis.LFilterDetector) {
       next.white.youtube[channelKey] ??= ts;
       if (name && !next.youtubeNames[channelKey]) next.youtubeNames[channelKey] = name;
     }
-    if (!(await verifyLiveYoutubeChannelsTab(sender, payload))) problem("STALE");
+    await requireLiveYoutubeChannelsTab(sender, payload);
     const saved = await commit(state, next, "youtube", null);
     try { await notify("youtube", saved.local.rev, false); } catch {}
     return { ...snapshot(saved, "youtube"), ...baseExtra };
