@@ -18,6 +18,10 @@
   const comments = document.querySelector('[data-setting="checkComments"]');
   const researchFields = document.querySelector("#sn-research-fields");
   const researchInput = document.querySelector("#sn-research-concurrency");
+  const xBlacklistSelect = document.querySelector("#sn-x-blacklist-action");
+  const xWhitelistFollowing = document.querySelector('[data-setting="xWhitelistFollowing"]');
+  const youtubeWhitelistChannels = document.querySelector('[data-setting="youtubeWhitelistChannels"]');
+  let pendingXBlacklistAction = null;
   const listTitles = {
     black: "非表示",
     white: "常に許可",
@@ -25,6 +29,11 @@
   };
   let state = null;
   let listSite = "x";
+  let listSelectionSeq = 0;
+  let detectedListSite;
+  let detectedTabId = null;
+  let listSiteChosenManually = false;
+  let circuitRefreshTimer = 0;
   let saving = false;
   let editingResearchConcurrency = false;
   let requestingHostPermissions = false;
@@ -71,7 +80,12 @@
           move.type = "button";
           move.disabled = saving;
           move.textContent = `${listTitles[destination]}へ移動`;
-          move.addEventListener("click", () => change("saveList", { site, key, bucket: destination }));
+          move.addEventListener("click", async () => {
+            if (site === "x" && destination === "black") await detectedListSitePromise;
+            const tabOpt = site === "x" && destination === "black" && Number.isInteger(detectedTabId)
+              ? { tabId: detectedTabId } : {};
+            void change("saveList", { site, key, bucket: destination, ...tabOpt });
+          });
           li.append(move);
         }
         ul.append(li);
@@ -105,16 +119,47 @@
       fieldset.disabled = saving || !state;
     }
     if (!state) return;
+    xBlacklistSelect.value = pendingXBlacklistAction ??
+      state.settings.xBlacklistAction ?? D.DEFAULTS.xBlacklistAction;
     if (!editingResearchConcurrency) {
       researchInput.value = String(state.settings.researchConcurrency ?? D.DEFAULTS.researchConcurrency);
     }
     for (const input of switches) input.checked = state.settings[input.dataset.setting];
+    if (xWhitelistFollowing) {
+      xWhitelistFollowing.disabled = !D.enabled(state.settings, "x");
+    }
+    if (youtubeWhitelistChannels) {
+      youtubeWhitelistChannels.disabled = !D.enabled(state.settings, "youtube");
+    }
     apiKey.placeholder = state.hasApiKey ? "API キー設定済み" : "未設定";
     comments.disabled = !state.hasApiKey;
-    const noteIssue = state.diagnostics?.some((item) => item.site === "note");
-    diagnostic.hidden = !state.settingsFailure && !noteIssue;
-    diagnostic.textContent = state.settingsFailure ? "前回の設定変更を保存できませんでした。" :
-      noteIssue ? "note の記事・投稿者情報を読み取れません。" : "";
+    const messages = [];
+    if (state.settingsFailure) messages.push("前回の設定変更を保存できませんでした。");
+    const active = (state.badgeStatus?.activeCircuits ?? [])
+      .filter(({ until }) => Number.isFinite(until) && until > Date.now());
+    if (active.some(({ route }) => route === "youtube_html")) {
+      messages.push("YouTube のページ取得を一時停止しています。");
+    }
+    if (active.some(({ route }) => route !== "youtube_html")) {
+      messages.push("一部の外部取得を一時停止しています。");
+    }
+    for (const [site, message] of [
+      ["youtube", "YouTube の動画情報を読み取れないタブがあります。"],
+      ["x", "X の投稿情報を読み取れないタブがあります。"],
+      ["note", "note の記事・投稿者情報を読み取れません。"]
+    ]) {
+      if (state.diagnostics?.some((item) => item.site === site)) messages.push(message);
+    }
+    diagnostic.hidden = messages.length === 0;
+    diagnostic.textContent = messages.join(" ");
+    clearTimeout(circuitRefreshTimer);
+    circuitRefreshTimer = 0;
+    if (active.length) {
+      const earliest = Math.min(...active.map(({ until }) => until));
+      circuitRefreshTimer = setTimeout(() => paint(false),
+        Math.min(2147483647, Math.max(50, earliest - Date.now() + 20)));
+      circuitRefreshTimer?.unref?.();
+    }
     hostPermissionsBanner.hidden = state.hostPermissionsMissing !== true;
     hostPermissionsButton.disabled = requestingHostPermissions || typeof W.permissions?.request !== "function";
     for (const form of ruleForms) {
@@ -173,6 +218,10 @@
         say("検出結果の一時データを消去しました。");
       } else if (type === "importData") {
         say("バックアップを読み込んで統合しました。");
+      } else if (type === "saveList" && reply.data.listResult) {
+        say(D.contextListText(reply.data.listResult, reply.data.label, {
+          bucket: reply.data.bucket, partial: reply.data.partial
+        }) ?? "保存済み");
       } else if (reply.data.moved) {
         say(`「${listTitles[payload.bucket]}」へ移動しました。`);
       } else {
@@ -188,6 +237,11 @@
         say("バックアップの note リストに、note の ID の形式（3〜16文字）に合わない項目があります。", true);
       } else if (reply?.code === "INVALID_X_KEYS") {
         say("バックアップの X リストに、投稿者を指定できない項目「i」があります。", true);
+      } else if (reply?.code === "HOST_PERMISSIONS_MISSING") {
+        say("サイトへのアクセスが許可されていないため、動画からチャンネルを特定できません。「サイトへのアクセスを許可」から許可してください。", true);
+        void refresh();
+      } else if (["VIDEO_CHANNEL_UNRESOLVED", "RETRY_LATER"].includes(reply?.code)) {
+        say(D.contextListText(reply.code) + "。", true);
       } else {
         say("変更を保存できませんでした。", true);
         if (["NOT_READY", "RECOVERY_REQUIRED", "UNREACHABLE"].includes(reply?.code)) {
@@ -203,8 +257,13 @@
     const data = new FormData(addForm);
     const site = data.get("site");
     const input = data.get("target");
-    if (!D.listKey(site, input)) return say("選んだサイトで使える ID・ユーザー名・URL のいずれかを入力してください。", true);
-    if (await change("saveList", { site, input, bucket: data.get("bucket") })) addForm.elements.target.value = "";
+    const isVideoURL = site === "youtube" && Boolean(D.youtubeVideoId(input));
+    if (!D.listKey(site, input) && !isVideoURL) return say("選んだサイトで使える ID・ユーザー名・URL のいずれかを入力してください。", true);
+    const bucket = data.get("bucket");
+    if (site === "x" && bucket === "black") await detectedListSitePromise;
+    const tabOpt = site === "x" && bucket === "black" && Number.isInteger(detectedTabId)
+      ? { tabId: detectedTabId } : {};
+    if (await change("saveList", { site, input, bucket, ...tabOpt })) addForm.elements.target.value = "";
   });
 
   apiForm.addEventListener("submit", async (event) => {
@@ -229,6 +288,9 @@
       "保持する：",
       "・リスト（「非表示」「今回だけ許可」「常に許可」）",
       "・各サイトの「自動非表示」",
+      "・X の非表示リスト登録時の動作",
+      "・X のフォロー中一覧からの自動許可",
+      "・YouTube の登録チャンネル一覧からの自動許可",
       "・「デバッグ表示」",
       "・YouTube API（「API キー」「投稿者本人のコメントも検査」）",
       "・調査設定（「同時に調査する数」）"
@@ -298,6 +360,22 @@
     if (value !== null && value !== previous) void ask("patchSettings", { researchConcurrency: value });
   });
 
+  xBlacklistSelect.addEventListener("change", async () => {
+    const value = xBlacklistSelect.value;
+    const saved = () => state?.settings?.xBlacklistAction ?? D.DEFAULTS.xBlacklistAction;
+    if (!state || saving || !D.validXBlacklistAction(value) || value === saved()) {
+      xBlacklistSelect.value = saved();
+      return;
+    }
+    pendingXBlacklistAction = value;
+    try {
+      await change("patchSettings", { xBlacklistAction: value });
+    } finally {
+      pendingXBlacklistAction = null;
+      xBlacklistSelect.value = saved();
+    }
+  });
+
   for (const input of switches) {
     input.addEventListener("change", () => {
       const key = input.dataset.setting;
@@ -327,21 +405,53 @@
     });
   }
 
+  function selectListSite(site) {
+    listSite = site;
+    for (const tab of listTabs) {
+      tab.setAttribute("aria-pressed", String(tab.dataset.listSite === site));
+    }
+    if (state) drawLists();
+  }
+
+  async function activeTabListSite() {
+    if (typeof W.tabs?.query !== "function") return null;
+    try {
+      const [tab] = await W.tabs.query({ active: true, currentWindow: true });
+      detectedTabId = Number.isInteger(tab?.id) ? tab.id : null;
+      const url = tab?.url;
+      if (typeof url !== "string" || url === "") return null;
+      const site = D.siteFor(url);
+      return site === "x" || site === "youtube" || site === "note" ? site : null;
+    } catch {
+      return null;
+    }
+  }
+
+  const detectedListSitePromise = activeTabListSite().then((site) => (detectedListSite = site));
+
   const tabs = [...document.querySelectorAll("[data-panel]")];
   for (const button of tabs) {
-    button.addEventListener("click", () => {
+    button.addEventListener("click", async () => {
+      const seq = ++listSelectionSeq;
+      const openingLists = button.dataset.panel === "lists" &&
+        button.getAttribute("aria-pressed") !== "true";
+      const auto = openingLists && !listSiteChosenManually;
+      if (auto && detectedListSite !== undefined) selectListSite(detectedListSite ?? "x");
       for (const item of tabs) {
         item.setAttribute("aria-pressed", String(item === button));
         document.getElementById(item.getAttribute("aria-controls")).hidden = item !== button;
       }
+      if (!auto || detectedListSite !== undefined) return;
+      const site = await detectedListSitePromise;
+      if (seq === listSelectionSeq && !listSiteChosenManually) selectListSite(site ?? "x");
     });
   }
 
   for (const button of listTabs) {
     button.addEventListener("click", () => {
-      listSite = button.dataset.listSite;
-      for (const tab of listTabs) tab.setAttribute("aria-pressed", String(tab === button));
-      if (state) drawLists();
+      ++listSelectionSeq;
+      listSiteChosenManually = true;
+      selectListSite(button.dataset.listSite);
     });
   }
 
@@ -377,5 +487,6 @@
     }
   });
 
+  window.addEventListener("pagehide", () => clearTimeout(circuitRefreshTimer));
   refresh();
 })();

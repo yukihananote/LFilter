@@ -3,6 +3,7 @@
 (() => {
   const D = globalThis.LFilterDetector;
   const RULE_ENGINE_VERSION = 21;
+  const QR_DECODER_VERSION = 2;
   const DAY = 86400000;
   const RETRY = 5000;
   const CHANNEL_IDENTITY_NEGATIVE_TTL = 30000;
@@ -138,8 +139,8 @@
     async function externalResult(urls, rules, revision, scope, budget) {
       if (budget !== null && budget <= 0 && urls.length) return { ...unknown(), retryAt: Date.now() + HOUR };
       const jobs = urls.slice(0, 3).map((url) => Promise.resolve().then(() =>
-        cache.resolve("external_post", [RULE_ENGINE_VERSION, revision, scope, url],
-          () => cache.resolve("external", [RULE_ENGINE_VERSION, revision, url], () => external.verify(url, rules),
+        cache.resolve("external_post", [RULE_ENGINE_VERSION, QR_DECODER_VERSION, revision, scope, url],
+          () => cache.resolve("external", [RULE_ENGINE_VERSION, QR_DECODER_VERSION, revision, url], () => external.verify(url, rules),
             (value) => value?.ttl || (value?.status === "unverified" && value.retryAt
               ? Math.max(RETRY, value.retryAt - Date.now()) : 0)),
           (value) => value?.status === "unverified" && value.ttl ? 30 * DAY : 0)

@@ -4,7 +4,8 @@
   const LIMIT = Object.freeze({
     url: 4096, keyword: 128, text: 16000, links: 128, decode: 3,
     near: 250, noteNear: 150, scanDelay: 180, routePoll: 600,
-    researchConcurrencyMin: 1, researchConcurrencyMax: 20
+    researchConcurrencyMin: 1, researchConcurrencyMax: 20,
+    followingBatchLimit: 100, youtubeChannelBatchLimit: 5
   });
   const PLATFORMS = Object.freeze({
     youtube: Object.freeze({ name: "YouTube", enabled: "enableYoutube", auto: "autoYoutube" }),
@@ -15,6 +16,7 @@
   const DEFAULTS = Object.freeze({
     enabled: true, enableYoutube: true, enableX: true, enableNote: true,
     autoYoutube: false, autoX: false, autoNote: false, debugMode: false,
+    xBlacklistAction: "hide", xWhitelistFollowing: false, youtubeWhitelistChannels: false,
     youtubeApiKey: "", checkComments: false, researchConcurrency: 8,
     customDomains: Object.freeze([]), customExcludedLinks: Object.freeze([]),
     customKeywords: Object.freeze([])
@@ -44,6 +46,8 @@
     (Object.getPrototypeOf(value) === Object.prototype || Object.getPrototypeOf(value) === null);
   const validResearchConcurrency = (value) => Number.isInteger(value) &&
     value >= LIMIT.researchConcurrencyMin && value <= LIMIT.researchConcurrencyMax;
+  const validXBlacklistAction = (value) =>
+    value === "hide" || value === "mute" || value === "block";
 
   function decodeOnce(s) {
     try { return decodeURIComponent(s); } catch {
@@ -615,6 +619,64 @@
     return own(PLATFORMS, site) && settings.enabled && settings[PLATFORMS[site].enabled];
   }
 
+  function youtubeVideoId(input) {
+    if (typeof input !== "string" || !/^https?:\/\//i.test(input.trim())) return null;
+    const entry = readURL(input);
+    if (!entry || entry.url.port) return null;
+    const { host, url } = entry;
+    const idPattern = /^[A-Za-z0-9_-]{11}$/;
+    if (host === "youtu.be") {
+      return /^\/([A-Za-z0-9_-]{11})\/?$/.exec(url.pathname)?.[1] ?? null;
+    }
+    if (!hostIs(host, "youtube.com")) return null;
+    if (url.pathname === "/watch" || url.pathname === "/watch/") {
+      const ids = url.searchParams.getAll("v");
+      return ids.length === 1 && idPattern.test(ids[0]) ? ids[0] : null;
+    }
+    return /^\/(?:shorts|live|embed)\/([A-Za-z0-9_-]{11})\/?$/.exec(url.pathname)?.[1] ?? null;
+  }
+
+  function contextListText(code, label, options = {}) {
+    const name = channelName(label);
+    const subject = name ? `「${name}」` : "";
+    const target = options?.bucket === "black" ? "「非表示」" :
+      options?.bucket === "white" ? "「常に許可」" : "指定したリスト";
+    const prep = options?.bucket === "black" || options?.bucket === "white" ? "へ" : "に";
+    let text = null;
+    switch (code) {
+      case "ADDED":
+        text = `${subject ? `${subject}を` : ""}${target}に追加しました。`;
+        break;
+      case "MOVED":
+        text = `${subject ? `${subject}を` : ""}${target}${prep}移動しました。`;
+        break;
+      case "ALREADY":
+        text = `${subject ? `${subject}は` : ""}${target}に登録済みです。`;
+        break;
+      case "INVALID":
+        text = "このリンクはリスト登録の対象外です";
+        break;
+      case "VIDEO_CHANNEL_UNRESOLVED":
+        text = "動画からチャンネルを特定できませんでした";
+        break;
+      case "HOST_PERMISSIONS_MISSING":
+        text = "サイトへのアクセス許可がないため処理できません。ポップアップから許可を有効にしてください";
+        break;
+      case "RETRY_LATER":
+        text = "通信または処理待ちが混み合っています。しばらくしてから再度お試しください";
+        break;
+      case "SAVE_FAILED":
+        text = "リストの保存に失敗しました";
+        break;
+      default:
+        return null;
+    }
+    if (options?.partial) {
+      text += "（@ハンドルで登録済みの同一チャンネルがある場合は、ポップアップで整理してください）";
+    }
+    return text;
+  }
+
   function listKey(site, input) {
     if (typeof input !== "string" || input.length > LIMIT.url) return null;
     let entry = input.trim();
@@ -667,9 +729,54 @@
       .replace(/[\p{Cc}\u202A-\u202E\u2066-\u2069\s]+/gu, " ").trim().slice(0, 200) : "";
   }
 
+  function xWhitelistFollowingEnabled(settings) {
+    return Boolean(enabled(settings, "x") && settings?.xWhitelistFollowing === true);
+  }
+
+  function parseXPathHandle(input, pattern) {
+    if (typeof input !== "string" || input.length > LIMIT.url) return null;
+    const parsed = readURL(input);
+    if (!parsed || siteFor(parsed.url.href) !== "x") return null;
+    const raw = pattern.exec(parsed.url.pathname)?.[1];
+    if (!raw) return null;
+    const key = listKey("x", raw);
+    return key && key === raw.toLowerCase() && validKey("x", key) ? key : null;
+  }
+
+  function parseXHandleUrl(input) {
+    return parseXPathHandle(input, /^\/([A-Za-z0-9_]{1,15})\/?$/);
+  }
+
+  function parseXFollowingUrl(input) {
+    return parseXPathHandle(input, /^\/([A-Za-z0-9_]{1,15})\/following\/?$/i);
+  }
+
+  function youtubeWhitelistChannelsEnabled(settings) {
+    return Boolean(enabled(settings, "youtube") && settings?.youtubeWhitelistChannels === true);
+  }
+
+  function parseYoutubeChannelFeedUrl(input) {
+    if (typeof input !== "string" || input.length > LIMIT.url) return false;
+    const parsed = readURL(input);
+    return Boolean(parsed && siteFor(parsed.url.href) === "youtube" &&
+      parsed.url.origin === "https://www.youtube.com" &&
+      parsed.url.pathname === "/feed/channels");
+  }
+
+  function parseYoutubeCreatorPath(input) {
+    if (typeof input !== "string" || input.length > LIMIT.url) return null;
+    const parsed = readURL(input);
+    if (!parsed || siteFor(parsed.url.href) !== "youtube" ||
+        parsed.url.origin !== "https://www.youtube.com") return null;
+    const path = parsed.url.pathname.replace(/\/$/, "");
+    if (!/^\/(?:channel\/UC[A-Za-z0-9_-]{22}|@[^/]+)$/u.test(path)) return null;
+    const key = listKey("youtube", path);
+    return key && creatorKeys("youtube", [key]).length === 1 ? key : null;
+  }
+
   const api = Object.freeze({
-    LIMIT, PLATFORMS, DEFAULTS, RULE_FIELDS, own, record, validResearchConcurrency, decode, isShortHost: (host) => SHORT_HOSTS.has(host), canMoveListKey,
-    cleanRule, compile, detect, candidateURLs, ruleExcluded, linkEvidence, validEvidence, windows, unlinkedWindows, hasUncoveredURLs, siteFor, validKey, enabled, listKey, creatorKeys, blacklistKey, channelName
+    LIMIT, PLATFORMS, DEFAULTS, RULE_FIELDS, own, record, validResearchConcurrency, validXBlacklistAction, xWhitelistFollowingEnabled, parseXHandleUrl, parseXFollowingUrl, youtubeWhitelistChannelsEnabled, parseYoutubeChannelFeedUrl, parseYoutubeCreatorPath, decode, isShortHost: (host) => SHORT_HOSTS.has(host), canMoveListKey,
+    cleanRule, compile, detect, candidateURLs, ruleExcluded, linkEvidence, validEvidence, windows, unlinkedWindows, hasUncoveredURLs, siteFor, validKey, enabled, listKey, creatorKeys, blacklistKey, channelName, youtubeVideoId, contextListText
   });
   if (typeof module === "object" && module && module.exports) module.exports = api;
   else root.LFilterDetector = api;

@@ -41,6 +41,21 @@
             <tr><th scope="row">note</th><td><input type="checkbox" data-setting="enableNote" aria-label="note の「有効」"></td><td><input type="checkbox" data-setting="autoNote" aria-label="note の「自動非表示」"></td></tr>
           </tbody>
         </table>
+        <label for="sn-x-blacklist-action">X の非表示リストに登録したとき</label>
+        <select id="sn-x-blacklist-action" aria-describedby="sn-x-blacklist-help">
+          <option value="hide">非表示のみ</option>
+          <option value="mute">非表示＋ミュート</option>
+          <option value="block">非表示＋ブロック</option>
+        </select>
+        <p id="sn-x-blacklist-help">ミュート・ブロックを選ぶと、新規登録時（「自動非表示」による登録を含む）に開いている X の対象投稿からアカウントへの操作も試みます。既存の登録には適用しません。ブロックするとフォロー関係が解除される場合があります。LFilter のリストから解除しても、X 側の操作は取り消しません。また X の画面操作を代行するため、X の利用規約・自動化ルール上の制約にご注意ください。</p>
+        <div class="sn-popup-switches">
+          <label><input type="checkbox" data-setting="xWhitelistFollowing" aria-describedby="sn-x-following-help"> 自分のフォロー中一覧（/following）で表示された相手を自動で「常に許可」に追加</label>
+        </div>
+        <p id="sn-x-following-help">自分の /following ページを開いている間に画面内へ表示されたフォロー中の相手だけを「常に許可」に追加します。すでに「非表示」にある相手は上書きしません。追加済みの許可は、この設定をオフにしたり X でフォロー解除したりしても自動削除しません。</p>
+        <div class="sn-popup-switches">
+          <label><input type="checkbox" data-setting="youtubeWhitelistChannels" aria-describedby="sn-youtube-channels-help"> YouTube の登録チャンネル一覧（/feed/channels）で表示されたチャンネルを自動で「常に許可」に追加</label>
+        </div>
+        <p id="sn-youtube-channels-help">登録チャンネル一覧ページ（/feed/channels）を開いている間に画面内へ表示された登録済みチャンネルの ID を確認して「常に許可」に追加します。すでに「非表示」にあるチャンネルは上書きしません。追加済みの許可は、この設定をオフにしたり登録解除したりしても自動削除しません。</p>
       </fieldset>
       <p>自動非表示をオフにすると、検出時に「非表示」「今回だけ許可」「常に許可」を選べます。デバッグ表示では非表示の対象を赤い破線で示します。</p>
       <details>

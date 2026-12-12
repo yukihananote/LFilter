@@ -57,14 +57,1369 @@
   let scanFrame = 0;
   let toast = null;
   let toastTimer = 0;
+  let toastSeq = 0;
+  let toastToken = 0;
   let contextInvalidated = false;
   let lastApiToast = 0;
   let youtubeNavigating = false;
+  let youtubeNavigatingTimer = 0;
   const feedbackSpec = SITE === "youtube" ? globalThis.LFilterYouTubeFeedback : null;
   const feedbackHolds = new Map();
   const feedback = feedbackSpec?.create({
-    document, style: getComputedStyle, cardSelector: YOUTUBE_CARD, cardVideo: youtubeCardVideo, KeyboardEvent
+    document, style: getComputedStyle, cardSelector: YOUTUBE_CARD, cardVideo: youtubeCardVideo, KeyboardEvent,
+    report: labels => { if (state?.settings?.debugMode) console.debug("[LFilter] feedback menu unmatched", labels); }
   });
+  const xFeedback = SITE === "x" ? globalThis.LFilterXFeedback?.create({
+    document, view: window, style: target => getComputedStyle(target), KeyboardEvent,
+    report: reason => debugXActionSkip("feedback", reason)
+  }) : null;
+  if (SITE === "x" && !xFeedback) console.warn("[LFilter] LFilterXFeedback unavailable");
+  const X_ACTION_QUEUE_LIMIT = 16;
+  const X_ACTION_SEEN_LIMIT = 256;
+  const X_ACTION_INPUT_GRACE = 450;
+  const X_ACTION_SURFACE_RETRY = 120;
+  const X_ACTION_RETRY_LIMIT = 2;
+  const X_FALLBACK_BATCH_LIMIT = 64;
+  const X_ACTION_FALLBACK_DEBOUNCE = 1000;
+  const X_MANUAL_NOTICE_TTL = 60_000;
+  const X_MANUAL_NOTICE_LIMIT = 12;
+  const X_MANUAL_TOAST_MS = 4500;
+
+  const pendingXActions = new Map();
+  const seenXActions = new Map();
+  const manualXRevs = new Map();
+  const manualXNotices = new Map();
+  const pendingFinalClicks = new Map();
+  const executedFinalClicks = new Map();
+  const xFallbackBatch = new Map();
+  const xFallbackOverflow = { mute: 0, block: 0 };
+  let activeXAction = null;
+  let nextXClickNonce = 1;
+  let xActionQuietUntil = 0;
+  let xActionTimer = 0;
+  let xFallbackTimer = 0;
+  let manualXTimer = 0;
+  let manualXToastToken = 0;
+  let manualXEpoch = 0;
+  let manualXUrl = location.href;
+  let autoToastUntil = 0;
+  let xActionPageAway = false;
+  const xLabel = action => action === "block" ? "ブロック" : "ミュート";
+
+  function debugXActionSkip(phase, reason) {
+    if (state?.settings?.debugMode) {
+      console.debug("[LFilter] X blacklist action skipped", phase, reason);
+    }
+  }
+
+  function xActionSameView(job, { allowHidden = false } = {}) {
+    return !contextInvalidated && (allowHidden || !document.hidden) &&
+      generation === job.generation && location.href === job.url;
+  }
+
+  function xActionRecordMatches(job) {
+    return !!state && D.enabled(state.settings, "x") &&
+      state.settings.xBlacklistAction === job.action &&
+      (!job.auto || state.settings[POLICY.auto] === true) &&
+      D.own(state.black, job.handle) && state.black[job.handle] === job.timestamp;
+  }
+
+  function xActionStateMatches(job) {
+    return ready && xActionSameView(job) &&
+      state?.rev >= job.rev && state.rev >= requestedRev &&
+      Date.now() < job.expires && xActionRecordMatches(job);
+  }
+
+  function xActionTargetMatches(job, target) {
+    return target?.node.matches("article") && !target.node.parentElement?.closest("article") &&
+      !target.quote && !target.ownerConflict && target.handle === job.handle &&
+      target.key === job.handle && (job.id === null || target.id === job.id) &&
+      listed(target.key, target.aliases) === "black";
+  }
+
+  function flushXFallbackBatch() {
+    xFallbackTimer = 0;
+    if (contextInvalidated || document.hidden ||
+        (!xFallbackBatch.size && !xFallbackOverflow.mute && !xFallbackOverflow.block)) return;
+    if (manualXTimer || manualXNotices.size) {
+      flushManualXNotices();
+      return;
+    }
+    const byAction = new Map();
+    for (const [handle, action] of xFallbackBatch) {
+      let list = byAction.get(action);
+      if (!list) byAction.set(action, list = []);
+      list.push(handle);
+    }
+    for (const action of ["mute", "block"]) {
+      if (xFallbackOverflow[action] && !byAction.has(action)) byAction.set(action, []);
+    }
+    const parts = [];
+    for (const [action, handles] of byAction) {
+      const head = handles.slice(0, 3).map(h => `@${h}`).join("、");
+      const extra = handles.length - 3 + xFallbackOverflow[action];
+      if (!head) {
+        parts.push(`${xFallbackOverflow[action]}件の自動${xLabel(action)}`);
+      } else {
+        const rest = extra > 0 ? ` ほか${extra}件` : "";
+        parts.push(`${head}${rest} の自動${xLabel(action)}`);
+      }
+    }
+    if (!showToast(`${parts.join("、")}を実行できませんでした（非表示リストへの登録は完了しています）。`, null, false)) {
+      return;
+    }
+    xFallbackBatch.clear();
+    xFallbackOverflow.mute = 0;
+    xFallbackOverflow.block = 0;
+    autoToastUntil = Date.now() + X_MANUAL_TOAST_MS;
+  }
+
+  function armXFallbackFlush() {
+    if (!xFallbackTimer && !manualXTimer && !manualXNotices.size &&
+        (xFallbackBatch.size || xFallbackOverflow.mute || xFallbackOverflow.block)) {
+      xFallbackTimer = setTimeout(flushXFallbackBatch, X_ACTION_FALLBACK_DEBOUNCE);
+    }
+  }
+
+  function manualXText(notice) {
+    return `@${notice.handle} の${xLabel(notice.action)}を実行できませんでした（非表示リストへの登録は完了しています）。`;
+  }
+
+  function manualXCurrent(item) {
+    return !contextInvalidated && !xActionPageAway &&
+      item.manualEpoch === manualXEpoch && item.generation === generation &&
+      item.url === location.href;
+  }
+
+  function clearManualXNotices() {
+    manualXEpoch++;
+    clearTimeout(manualXTimer);
+    manualXTimer = 0;
+    if (manualXToastToken && toastToken === manualXToastToken) {
+      clearTimeout(toastTimer);
+      toastTimer = 0;
+      toastToken = 0;
+      toast?.remove();
+    }
+    manualXToastToken = 0;
+    autoToastUntil = 0;
+    manualXNotices.clear();
+  }
+
+  function syncManualXUrl() {
+    if (manualXUrl === location.href) return;
+    manualXUrl = location.href;
+    clearManualXNotices();
+    if (!xActionPageAway && !document.hidden && route === routeKey()) {
+      armXFallbackFlush();
+    }
+  }
+
+  function pruneManualXNotices(now = Date.now()) {
+    for (const [rev, notice] of manualXNotices) {
+      if (notice.until <= now || !manualXCurrent(notice)) manualXNotices.delete(rev);
+    }
+  }
+
+  function flushManualXNotices() {
+    syncManualXUrl();
+    pruneManualXNotices();
+    if (contextInvalidated || document.hidden || xActionPageAway || manualXTimer) return;
+    const next = manualXNotices.entries().next();
+    if (next.done) {
+      armXFallbackFlush();
+      return;
+    }
+    const remainingAuto = autoToastUntil - Date.now();
+    if (remainingAuto > 0) {
+      manualXTimer = setTimeout(() => {
+        manualXTimer = 0;
+        flushManualXNotices();
+      }, remainingAuto);
+      return;
+    }
+    const [rev, notice] = next.value;
+    if (!showToast(manualXText(notice), null, false)) return;
+    manualXToastToken = toastToken;
+    manualXNotices.delete(rev);
+    manualXTimer = setTimeout(() => {
+      manualXTimer = 0;
+      manualXToastToken = 0;
+      flushManualXNotices();
+    }, X_MANUAL_TOAST_MS);
+  }
+
+  function reportManualXFallback(job, { urlMismatch = false } = {}) {
+    syncManualXUrl();
+    const record = manualXRevs.get(job.rev);
+    if (!record || record.reported || contextInvalidated || xActionPageAway ||
+        job.manualEpoch !== manualXEpoch || job.generation !== generation) return;
+
+    record.reported = true;
+    const notice = {
+      rev: job.rev,
+      handle: job.handle,
+      action: job.action,
+      url: urlMismatch ? location.href : job.url,
+      generation,
+      manualEpoch: manualXEpoch,
+      until: 0
+    };
+    if (!manualXCurrent(notice)) return;
+    const now = Date.now();
+    pruneManualXNotices(now);
+    if (manualXNotices.size >= X_MANUAL_NOTICE_LIMIT) {
+      debugXActionSkip("fallback", "manual-notice-full");
+      return;
+    }
+
+    const until = now + X_MANUAL_NOTICE_TTL;
+    record.until = Math.max(record.until, until);
+    notice.until = until;
+    manualXNotices.set(job.rev, notice);
+    if (!document.hidden) flushManualXNotices();
+  }
+
+  function notifyXActionFallback(job, options = undefined) {
+    if (contextInvalidated) return;
+    if (!job?.auto) return reportManualXFallback(job, options);
+    const { handle, action } = job;
+    if (xFallbackBatch.has(handle) || xFallbackBatch.size < X_FALLBACK_BATCH_LIMIT) {
+      xFallbackBatch.set(handle, action);
+    } else {
+      xFallbackOverflow[action]++;
+    }
+    if (!document.hidden) armXFallbackFlush();
+  }
+
+  function evictXAction() {
+    let victim = null;
+    for (const job of pendingXActions.values()) {
+      if (job.auto && (!victim || job.expires < victim.expires)) victim = job;
+    }
+    if (!victim) return false;
+    pendingXActions.delete(victim.handle);
+    notifyXActionFallback(victim);
+    return true;
+  }
+
+  function reconcileXActions(now = Date.now()) {
+    const synchronized = state && state.rev >= requestedRev;
+    for (const [handle, job] of pendingXActions) {
+      if (synchronized && state.rev >= job.rev && !xActionRecordMatches(job)) {
+        pendingXActions.delete(handle);
+      } else if (!xActionSameView(job, { allowHidden: job.auto }) || job.expires <= now) {
+        pendingXActions.delete(handle);
+        notifyXActionFallback(job);
+      }
+    }
+
+    const job = activeXAction;
+    if (job && synchronized && state.rev >= job.rev && !xActionRecordMatches(job)) {
+      xFeedback.cancel();
+    }
+  }
+
+  function receiveXAction(message) {
+    const { rev, timestamp, handle, action, id, url, expires, auto = false } = message;
+    const now = Date.now();
+    const skipReason =
+      !xFeedback ? "feedback-unavailable" :
+      contextInvalidated ? "context-invalidated" :
+      xActionPageAway ? "page-away" :
+      null;
+    if (skipReason !== null) {
+      debugXActionSkip("receive", skipReason);
+      return;
+    }
+    if (!Number.isSafeInteger(rev) || rev < 0 || !Number.isSafeInteger(timestamp) ||
+        !Number.isSafeInteger(expires) || expires <= now ||
+        typeof auto !== "boolean" || typeof handle !== "string" ||
+        D.listKey("x", handle) !== handle ||
+        (action !== "mute" && action !== "block") ||
+        (id !== null && (typeof id !== "string" || !/^\d{1,24}$/.test(id))) ||
+        typeof url !== "string") return;
+
+    let parsedUrl;
+    try { parsedUrl = new URL(url); } catch { return; }
+    if (!/^https?:$/.test(parsedUrl.protocol) || parsedUrl.username || parsedUrl.password ||
+        D.siteFor(parsedUrl.href) !== "x") return;
+
+    checkRoute();
+    syncManualXUrl();
+    for (const [seenRev, until] of seenXActions) {
+      if (until <= now) seenXActions.delete(seenRev);
+    }
+    const retainedManualRevs = new Set();
+    for (const pendingJob of pendingXActions.values()) {
+      if (!pendingJob.auto) retainedManualRevs.add(pendingJob.rev);
+    }
+    if (activeXAction && !activeXAction.auto) {
+      retainedManualRevs.add(activeXAction.rev);
+    }
+    for (const [seenRev, record] of manualXRevs) {
+      if (record.until <= now && !retainedManualRevs.has(seenRev) &&
+          !manualXNotices.has(seenRev)) {
+        manualXRevs.delete(seenRev);
+      }
+    }
+    if (seenXActions.has(rev) || manualXRevs.has(rev) || pendingXActions.get(handle)?.rev >= rev ||
+        (activeXAction?.handle === handle && activeXAction.rev >= rev)) return;
+
+    const job = {
+      rev, timestamp, handle, action, id, url, expires, auto, generation,
+      manualEpoch: manualXEpoch
+    };
+    if (!auto) {
+      if (manualXRevs.size >= X_ACTION_SEEN_LIMIT) {
+        debugXActionSkip("receive", "manual-seen-full");
+        return;
+      }
+      manualXRevs.set(rev, { until: expires, reported: false });
+    }
+
+    if (url !== location.href) {
+      debugXActionSkip("receive", "url-mismatch");
+      if (auto && seenXActions.size < X_ACTION_SEEN_LIMIT) seenXActions.set(rev, expires);
+      notifyXActionFallback(job, { urlMismatch: true });
+      return;
+    }
+    if (!auto && document.hidden) {
+      debugXActionSkip("receive", "document-hidden");
+      notifyXActionFallback(job);
+      return;
+    }
+
+    requestedRev = Math.max(requestedRev, rev);
+    reconcileXActions(now);
+
+    const full = !pendingXActions.has(handle) && pendingXActions.size >= X_ACTION_QUEUE_LIMIT;
+    if (seenXActions.size >= X_ACTION_SEEN_LIMIT || (full && !(auto && evictXAction()))) {
+      notifyXActionFallback(job);
+    } else {
+      seenXActions.set(rev, expires);
+      pendingXActions.delete(handle);
+      pendingXActions.set(handle, job);
+    }
+
+    if (!ready || (state?.rev ?? -1) < requestedRev) refresh();
+    else if (!document.hidden) schedule();
+  }
+
+  function cancelXAction() {
+    clearManualXNotices();
+    pendingXActions.clear();
+    pendingFinalClicks.clear();
+    clearTimeout(xActionTimer);
+    xActionTimer = 0;
+    clearTimeout(xFallbackTimer);
+    xFallbackTimer = 0;
+    xFallbackBatch.clear();
+    xFallbackOverflow.mute = 0;
+    xFallbackOverflow.block = 0;
+    xActionQuietUntil = 0;
+    xFeedback?.cancel(true);
+  }
+
+  function suspendXActions() {
+    clearTimeout(xActionTimer);
+    xActionTimer = 0;
+    clearTimeout(xFallbackTimer);
+    xFallbackTimer = 0;
+    pendingFinalClicks.clear();
+    for (const [handle, job] of pendingXActions) {
+      if (!job.auto) {
+        pendingXActions.delete(handle);
+        notifyXActionFallback(job);
+      }
+    }
+    if (activeXAction && !activeXAction.auto) activeXAction.hiddenDropped = true;
+    xFeedback?.cancel(true);
+  }
+
+  function resumeXActions() {
+    syncManualXUrl();
+    reconcileXActions();
+    flushManualXNotices();
+    armXFallbackFlush();
+    if (pendingXActions.size && !document.hidden) schedule();
+  }
+
+  function wakeXActions(delay) {
+    clearTimeout(xActionTimer);
+    xActionTimer = setTimeout(() => {
+      xActionTimer = 0;
+      reconcileXActions();
+      if (pendingXActions.size && !document.hidden) schedule();
+    }, Math.max(1, delay));
+  }
+
+  function noteXActionInput(event) {
+    if (!event.isTrusted) return;
+    xActionQuietUntil = Date.now() + X_ACTION_INPUT_GRACE;
+    if (event.type === "wheel" || event.type === "touchstart") {
+      xFeedback.noteScroll?.();
+    } else {
+      xFeedback.noteInput?.(event.target);
+      xFeedback.cancel(true);
+    }
+    if (pendingXActions.size) wakeXActions(X_ACTION_INPUT_GRACE);
+  }
+
+  function runPendingXAction(targets) {
+    const now = Date.now();
+    reconcileXActions(now);
+    if (activeXAction || !ready || !state || state.rev < requestedRev ||
+        document.hidden || !pendingXActions.size) return;
+
+    const firstExpiry = Math.min(...Array.from(pendingXActions.values(), job => job.expires));
+    if (now < xActionQuietUntil) {
+      wakeXActions(Math.min(xActionQuietUntil, firstExpiry) - now);
+      return;
+    }
+    if (!xFeedback.canStart()) {
+      wakeXActions(Math.min(X_ACTION_SURFACE_RETRY, firstExpiry - now));
+      return;
+    }
+
+    const deferred = [];
+    try {
+      for (const [handle, job] of pendingXActions) {
+        pendingXActions.delete(handle);
+        if (!xActionStateMatches(job)) continue;
+
+        const target = targets.find(candidate => xActionTargetMatches(job, candidate));
+        if (!target) {
+          if (job.auto) deferred.push(job);
+          else notifyXActionFallback(job);
+          continue;
+        }
+        const { node, hide, id } = target;
+        activeXAction = job;
+        const submitted = xFeedback.submit({
+          ...job, node, hide, id,
+          paused() {
+            return !ready || (state?.rev ?? -1) < requestedRev;
+          },
+          current() {
+            if (!xActionStateMatches(job) || !node.isConnected ||
+                node.parentElement?.closest("article")) return false;
+            const current = xTarget(node);
+            return xActionTargetMatches(job, current) && current.id === id && current.hide === hide;
+          },
+          async commitClick(runJob, performSyncClick) {
+            if (runJob.cancelled || runJob.yielded) return false;
+            const started = Date.now();
+            const waitMs = Math.min(3000, runJob.expires - started);
+            if (waitMs <= 0) return false;
+            const expires = started + waitMs;
+            const monoNow = typeof globalThis.performance?.now === "function"
+              ? () => globalThis.performance.now()
+              : null;
+            const localDeadline = monoNow ? monoNow() + waitMs : Infinity;
+            const nonce = globalThis.crypto?.randomUUID?.() || "xclk-" + String(nextXClickNonce++).padStart(6, "0");
+            let timer;
+            let clicked = false;
+            let finishCancel;
+            const cancelled = new Promise((resolve) => { finishCancel = resolve; });
+            const cancelWait = () => {
+              pendingFinalClicks.delete(nonce);
+              finishCancel({ ok: false, code: "CANCELLED" });
+            };
+            pendingFinalClicks.set(nonce, () => {
+              pendingFinalClicks.delete(nonce);
+              if (Date.now() >= expires || (monoNow && monoNow() >= localDeadline) ||
+                  contextInvalidated || xActionPageAway || document.hidden ||
+                  runJob.cancelled || runJob.yielded || !xActionStateMatches(runJob)) {
+                return false;
+              }
+              clicked = Boolean(performSyncClick());
+              return clicked;
+            });
+            runJob.cancelWait = cancelWait;
+            try {
+              const reply = await Promise.race([
+                cancelled,
+                ask("requestXFinalClick", {
+                  rev: runJob.rev,
+                  handle: runJob.handle,
+                  action: runJob.action,
+                  timestamp: runJob.timestamp,
+                  expires,
+                  auto: runJob.auto,
+                  url: location.href,
+                  nonce
+                }),
+                new Promise((resolve) => {
+                  timer = setTimeout(() => resolve({ ok: false, code: "TIMEOUT" }), waitMs);
+                })
+              ]);
+              if (reply?.ok && reply.data) accept(reply.data);
+              return clicked || Boolean(reply?.ok && reply.data?.committed);
+            } finally {
+              if (runJob.cancelWait === cancelWait) delete runJob.cancelWait;
+              clearTimeout(timer);
+              pendingFinalClicks.delete(nonce);
+            }
+          },
+          onResult({ ok, reason }) {
+            if (activeXAction === job) activeXAction = null;
+            if (!job.auto) {
+              syncManualXUrl();
+              if (!manualXCurrent(job)) {
+                if (!document.hidden) schedule();
+                return;
+              }
+              if (job.hiddenDropped || document.hidden) {
+                if (!ok && (reason === "yielded" || reason === "unmatched") &&
+                    xActionRecordMatches(job)) {
+                  notifyXActionFallback(job);
+                }
+                if (!document.hidden) schedule();
+                return;
+              }
+            }
+            const view = xActionSameView(job, { allowHidden: job.auto });
+            const hiddenYield = reason === "yielded" && document.hidden;
+            const attempts = (job.attempts ?? 0) + (hiddenYield ? 0 : 1);
+            if (!ok && reason === "yielded" && view && xActionRecordMatches(job) &&
+                Date.now() < job.expires && (job.attempts ?? 0) < X_ACTION_RETRY_LIMIT &&
+                !pendingXActions.has(job.handle)) {
+              pendingXActions.set(job.handle, { ...job, attempts });
+              wakeXActions(X_ACTION_INPUT_GRACE);
+            } else if (!ok && (reason === "unmatched" || reason === "yielded") &&
+                !contextInvalidated && xActionRecordMatches(job) &&
+                !pendingXActions.has(job.handle)) {
+              notifyXActionFallback(job);
+            }
+            if (!document.hidden) schedule();
+          }
+        });
+        if (!submitted) {
+          activeXAction = null;
+          notifyXActionFallback(job);
+          schedule();
+        }
+        return;
+      }
+    } finally {
+      for (const job of deferred) {
+        if (!pendingXActions.has(job.handle)) pendingXActions.set(job.handle, job);
+      }
+      if (deferred.length && !activeXAction) {
+        const nextExpiry = Math.min(...deferred.map(job => job.expires));
+        wakeXActions(nextExpiry - Date.now());
+      }
+    }
+  }
+
+  const X_FOLLOWING_IDLE_MS = 600;
+  const X_FOLLOWING_MAX_WAIT_MS = 2000;
+  const X_FOLLOWING_SEND_GAP_MS = 1000;
+  const X_FOLLOWING_BATCH_SIZE = D.LIMIT.followingBatchLimit;
+  const X_FOLLOWING_SESSION_LIMIT = 2000;
+  const X_FOLLOWING_RETRY_LIMIT = 3;
+  let followingSession = null;
+  let nextFollowingSessionId = 1;
+
+  function resetFollowingWhitelist() {
+    if (!followingSession) return;
+    clearTimeout(followingSession.timer);
+    clearTimeout(followingSession.toastTimer);
+    followingSession = null;
+  }
+
+  function ensureFollowingSession(owner) {
+    if (followingSession && followingSession.generation === generation && followingSession.owner === owner) {
+      return followingSession;
+    }
+    resetFollowingWhitelist();
+    followingSession = {
+      id: globalThis.crypto?.randomUUID?.() || "xf-" + String(nextFollowingSessionId++).padStart(6, "0"),
+      generation,
+      owner,
+      handled: new Set(),
+      pending: new Set(),
+      inFlight: new Set(),
+      timer: 0,
+      toastTimer: 0,
+      firstQueuedAt: 0,
+      lastSentAt: 0,
+      notBefore: 0,
+      retryCount: 0,
+      pendingToastCount: 0,
+      warnedLimit: false,
+      warnedSave: false
+    };
+    return followingSession;
+  }
+
+  function notHiddenInTree(node, { ignoreOwn = false, cache = null } = {}) {
+    if (!node?.isConnected) return false;
+    for (let p = node; p; p = p.parentElement) {
+      if (p.hasAttribute?.("hidden") || p.getAttribute?.("aria-hidden") === "true") return false;
+      if (ignoreOwn && p.hasAttribute?.(HIDDEN)) continue;
+      let hiddenCss = cache?.get(p);
+      if (hiddenCss === undefined) {
+        const css = typeof getComputedStyle === "function" ? getComputedStyle(p) : null;
+        hiddenCss = Boolean(css && (css.display === "none" || css.visibility === "hidden" ||
+          css.visibility === "collapse" || css.contentVisibility === "hidden"));
+        cache?.set(p, hiddenCss);
+      }
+      if (hiddenCss) return false;
+    }
+    return true;
+  }
+
+  function elementVisible(node, cache = null) {
+    return notHiddenInTree(node, { cache }) &&
+      [...node.getClientRects()].some(rect => rect.width > 0 && rect.height > 0);
+  }
+
+  function elementInViewport(node, hitTarget = null) {
+    if (document.hidden || (document.visibilityState && document.visibilityState !== "visible")) return false;
+    const rect = node.getBoundingClientRect();
+    const vw = window.innerWidth || document.documentElement?.clientWidth || 0;
+    const vh = window.innerHeight || document.documentElement?.clientHeight || 0;
+    if (!(rect.width > 0 && rect.height > 0 &&
+          rect.bottom > 0 && rect.right > 0 && rect.top < vh && rect.left < vw)) {
+      return false;
+    }
+    if (hitTarget && typeof document.elementFromPoint === "function") {
+      const hRect = hitTarget.getBoundingClientRect();
+      if (hRect.width > 0 && hRect.height > 0) {
+        const cx = Math.min(vw - 1, Math.max(0, (hRect.left + hRect.right) / 2));
+        const cy = Math.min(vh - 1, Math.max(0, (hRect.top + hRect.bottom) / 2));
+        const hit = document.elementFromPoint(cx, cy);
+        if (hit && !node.contains(hit)) return false;
+      }
+    }
+    return true;
+  }
+
+  function xOwnProfileHandle() {
+    const handles = new Set();
+    for (const link of document.querySelectorAll('a[data-testid="AppTabBar_Profile_Link"]')) {
+      const raw = link.getAttribute("href");
+      if (!raw) return null;
+      let resolved;
+      try { resolved = new URL(raw, location.href); } catch { return null; }
+      if (resolved.origin !== location.origin) return null;
+      const handle = D.parseXHandleUrl(resolved.href);
+      if (!handle) return null;
+      handles.add(handle);
+    }
+    return handles.size === 1 ? [...handles][0] : null;
+  }
+
+  function xFollowingContext({ allowHidden = false } = {}) {
+    if (window.top !== window || SITE !== "x" || !ready || contextInvalidated ||
+        (!allowHidden && document.hidden) ||
+        !D.xWhitelistFollowingEnabled(state?.settings)) return null;
+    const owner = D.parseXFollowingUrl(location.href);
+    if (!owner || xOwnProfileHandle() !== owner) return null;
+    const primaries = [...document.querySelectorAll('[data-testid="primaryColumn"]')]
+      .filter(node => !node.closest('aside,[data-testid="sidebarColumn"]'));
+    if (primaries.length !== 1) return null;
+    const root = primaries[0];
+    const selectedTabs = [...root.querySelectorAll('[role="tab"][aria-selected="true"]')];
+    let tabMatched = false;
+    for (const tab of selectedTabs) {
+      const anchor = tab.matches("a[href]") ? tab : (tab.querySelector("a[href]") || tab.closest("a[href]"));
+      const raw = anchor?.getAttribute("href");
+      if (!raw) return null;
+      let tabUrl;
+      try { tabUrl = new URL(raw, location.href); } catch { return null; }
+      if (tabUrl.origin !== location.origin || D.parseXFollowingUrl(tabUrl.href) !== owner) {
+        return null;
+      }
+      tabMatched = true;
+    }
+    return tabMatched ? { owner, root } : null;
+  }
+
+  function xAnchorConfirmsHandle(anchor, handle) {
+    const expected = "@" + handle;
+    if (anchor.textContent.trim().toLowerCase() === expected) return true;
+    return [...anchor.querySelectorAll("div,span")].some(el =>
+      el.textContent.trim().toLowerCase() === expected);
+  }
+
+  function xFollowingCellHandle(cell, root) {
+    if (!cell || cell.closest('[data-testid="primaryColumn"]') !== root ||
+        cell.parentElement?.closest('[data-testid="UserCell"]') ||
+        cell.closest('aside,[data-testid="sidebarColumn"],[data-testid="placementTracking"]') ||
+        cell.querySelector('[data-testid="placementTracking"]') ||
+        !elementVisible(cell) || !elementInViewport(cell)) {
+      return null;
+    }
+
+    const buttons = [...cell.querySelectorAll('button,[role="button"]')]
+      .filter(btn => btn.closest('[data-testid="UserCell"]') === cell && elementVisible(btn));
+    const unfollows = buttons.filter(btn => /(?:^|-)unfollow$/i.test(btn.getAttribute("data-testid") || ""));
+    const follows = buttons.filter(btn => /(?:^|-)follow$/i.test(btn.getAttribute("data-testid") || ""));
+    if (unfollows.length !== 1 || follows.length > 0) return null;
+    const unfollowBtn = unfollows[0];
+
+    const headerHandles = new Set();
+    const confirmedHandles = new Set();
+    for (const anchor of cell.querySelectorAll("a[href]")) {
+      if (anchor.closest('[data-testid="UserCell"]') !== cell ||
+          anchor.closest('[data-testid="UserDescription"]') ||
+          (unfollowBtn.compareDocumentPosition(anchor) & Node.DOCUMENT_POSITION_FOLLOWING)) {
+        continue;
+      }
+      const raw = anchor.getAttribute("href");
+      if (!raw) continue;
+      let resolved;
+      try { resolved = new URL(raw, location.href); } catch { continue; }
+      if (resolved.origin !== location.origin) continue;
+      const handle = D.parseXHandleUrl(resolved.href);
+      if (!handle) continue;
+      if (anchor.textContent.trim()) headerHandles.add(handle);
+      if (xAnchorConfirmsHandle(anchor, handle)) confirmedHandles.add(handle);
+    }
+    if (confirmedHandles.size !== 1) return null;
+    const [handle] = confirmedHandles;
+    return headerHandles.size === 1 && headerHandles.has(handle) ? handle : null;
+  }
+
+  function scheduleFollowingFlush(session, delayOverride = null) {
+    if (contextInvalidated || document.hidden || !session.pending.size || session.inFlight.size) return;
+    const now = Date.now();
+    const waitMs = Math.max(
+      delayOverride !== null ? Math.max(0, delayOverride) : Math.max(
+        0,
+        Math.min(
+          X_FOLLOWING_IDLE_MS,
+          (session.firstQueuedAt + X_FOLLOWING_MAX_WAIT_MS) - now
+        ),
+        (session.lastSentAt + X_FOLLOWING_SEND_GAP_MS) - now
+      ),
+      (session.notBefore || 0) - now
+    );
+    clearTimeout(session.timer);
+    session.timer = setTimeout(() => {
+      session.timer = 0;
+      if (followingSession === session) void flushFollowingWhitelist(session);
+    }, waitMs);
+  }
+
+  async function flushFollowingWhitelist(session) {
+    if (checkRoute() || followingSession !== session || contextInvalidated ||
+        document.hidden || session.inFlight.size || !session.pending.size) return;
+    const ctx = xFollowingContext();
+    if (!ctx || ctx.owner !== session.owner) {
+      resetFollowingWhitelist();
+      return;
+    }
+
+    const batch = [];
+    for (const key of session.pending) {
+      batch.push(key);
+      if (batch.length >= X_FOLLOWING_BATCH_SIZE) break;
+    }
+    for (const key of batch) {
+      session.pending.delete(key);
+      session.inFlight.add(key);
+    }
+    if (!session.pending.size) session.firstQueuedAt = 0;
+    session.lastSentAt = Date.now();
+    const sentGeneration = generation;
+
+    let reply;
+    try {
+      reply = await ask("addXFollowingWhitelistBatch", {
+        owner: ctx.owner, url: location.href, sessionId: session.id, keys: batch
+      });
+    } catch {
+      reply = null;
+    }
+
+    if (contextInvalidated || followingSession !== session) return;
+    if (generation !== sentGeneration) {
+      resetFollowingWhitelist();
+      return;
+    }
+    for (const key of batch) session.inFlight.delete(key);
+
+    if (reply?.ok) {
+      session.retryCount = 0;
+      const data = reply.data;
+      if (data) accept(data);
+      if (data?.disabled) {
+        resetFollowingWhitelist();
+        return;
+      }
+      for (const list of [data?.addedKeys, data?.alreadyWhiteKeys, data?.protectedBlackKeys, data?.limitSkippedKeys]) {
+        for (const key of list || []) session.handled.add(key);
+      }
+      const addedCount = data?.addedKeys?.length || 0;
+      if (addedCount > 0) {
+        session.pendingToastCount += addedCount;
+        if (!session.toastTimer) {
+          session.toastTimer = setTimeout(() => {
+            session.toastTimer = 0;
+            const total = session.pendingToastCount;
+            session.pendingToastCount = 0;
+            if (total > 0 && !contextInvalidated && !document.hidden) {
+              showToast(`フォロー中の ${total} 件を「常に許可」に追加しました。`, null, false);
+            }
+          }, 800);
+        }
+      }
+      if (data?.limitSkippedKeys?.length && !session.warnedLimit) {
+        session.warnedLimit = true;
+        showToast("「常に許可」の自動追加上限に達したため、一部を追加できませんでした。");
+      }
+      if (session.pending.size) scheduleFollowingFlush(session);
+      return;
+    }
+
+    if (reply?.code === "RETRY_LATER") {
+      for (const key of batch) {
+        if (!session.handled.has(key)) session.pending.add(key);
+      }
+      if (!session.firstQueuedAt && session.pending.size) session.firstQueuedAt = Date.now();
+      session.notBefore = Math.max(session.notBefore || 0, Date.now() + 5000);
+      if (!document.hidden && session.pending.size) scheduleFollowingFlush(session);
+      return;
+    }
+    if (["INVALID", "FORBIDDEN", "STALE"].includes(reply?.code)) {
+      resetFollowingWhitelist();
+      return;
+    }
+    for (const key of batch) {
+      if (!session.handled.has(key)) session.pending.add(key);
+    }
+    if (!session.firstQueuedAt && session.pending.size) session.firstQueuedAt = Date.now();
+    if (session.retryCount < X_FOLLOWING_RETRY_LIMIT) {
+      session.retryCount++;
+      const delay = 2000 * session.retryCount;
+      session.notBefore = Math.max(session.notBefore || 0, Date.now() + delay);
+      scheduleFollowingFlush(session, delay);
+    } else {
+      if (!session.warnedSave) {
+        session.warnedSave = true;
+        showToast("フォロー中アカウントの自動許可を保存できませんでした。");
+      }
+      session.retryCount = 0;
+      session.notBefore = Math.max(session.notBefore || 0, Date.now() + 60000);
+      if (session.pending.size) scheduleFollowingFlush(session);
+    }
+  }
+
+  function scanFollowing() {
+    if (SITE !== "x") return false;
+    const routeOwner = D.parseXFollowingUrl(location.href);
+    if (!routeOwner || !D.xWhitelistFollowingEnabled(state?.settings)) {
+      resetFollowingWhitelist();
+      return Boolean(routeOwner);
+    }
+    const ctx = xFollowingContext();
+    if (!ctx) return true;
+
+    const session = ensureFollowingSession(ctx.owner);
+    let added = false;
+    for (const cell of ctx.root.querySelectorAll('[data-testid="UserCell"]')) {
+      const handle = xFollowingCellHandle(cell, ctx.root);
+      if (!handle) continue;
+      if (D.own(state.white, handle) || D.own(state.black, handle)) {
+        session.handled.add(handle);
+        continue;
+      }
+      if (session.handled.has(handle) || session.pending.has(handle) || session.inFlight.has(handle)) {
+        continue;
+      }
+      if (session.handled.size + session.pending.size + session.inFlight.size >= X_FOLLOWING_SESSION_LIMIT) {
+        if (!session.warnedLimit) {
+          session.warnedLimit = true;
+          showToast("このページでの自動追加上限に達しました。");
+        }
+        break;
+      }
+      if (!session.firstQueuedAt) session.firstQueuedAt = Date.now();
+      session.pending.add(handle);
+      added = true;
+    }
+    if (added && !session.inFlight.size) scheduleFollowingFlush(session);
+    return true;
+  }
+
+  const YOUTUBE_CHANNEL_IDLE_MS = 250;
+  const YOUTUBE_CHANNEL_MAX_WAIT_MS = 1000;
+  const YOUTUBE_CHANNEL_SEND_GAP_MS = 850;
+  const YOUTUBE_CHANNEL_BATCH_SIZE = D.LIMIT?.youtubeChannelBatchLimit ?? 5;
+  const YOUTUBE_CHANNEL_SESSION_LIMIT = 2000;
+  const YOUTUBE_CHANNEL_RETRY_LIMIT = 1;
+  let youtubeChannelSession = null;
+  let nextYoutubeChannelSessionId = 1;
+  let youtubeHostGrantEpoch = 0;
+  const YOUTUBE_POLICY_RECHECK_MS = 60 * 60 * 1000;
+
+  function resetYoutubeChannelsWhitelist() {
+    if (!youtubeChannelSession) return;
+    clearTimeout(youtubeChannelSession.timer);
+    clearTimeout(youtubeChannelSession.toastTimer);
+    youtubeChannelSession = null;
+  }
+
+  const YT_CHANNELS_BROWSE =
+    'ytd-browse[page-subtype="subscriptions-channels"],ytd-browse[page-subtype="channels"]';
+  const YT_CHANNEL_ATTRS = new Set([
+    "subscribed", "subscribe-button-invisible", "invisible",
+    "aria-label", "aria-pressed", "role", "id"
+  ]);
+  const YT_SUBSCRIBE_UI =
+    "ytd-subscribe-button-renderer,yt-subscribe-button-view-model";
+  const YT_NOTIFICATION_UI =
+    "#notification-preference-button," +
+    "ytd-subscription-notification-toggle-button-renderer-next," +
+    "ytd-subscription-notification-toggle-button-renderer," +
+    "yt-subscription-notification-toggle-button-view-model";
+
+  function youtubeBlackHandleStamp(black) {
+    return JSON.stringify(Object.keys(black || {}).filter(k => k.startsWith("/@")).sort());
+  }
+
+  function ensureYoutubeChannelSession() {
+    if (youtubeChannelSession && youtubeChannelSession.generation === generation) {
+      return youtubeChannelSession;
+    }
+    resetYoutubeChannelsWhitelist();
+    youtubeChannelSession = {
+      id: globalThis.crypto?.randomUUID?.() || "yt-ch-" + String(nextYoutubeChannelSessionId++).padStart(4, "0"),
+      generation,
+      handled: new Set(),
+      policyHeld: new Map(),
+      pending: new Map(),
+      inFlight: new Map(),
+      timer: 0,
+      toastTimer: 0,
+      firstQueuedAt: 0,
+      lastSentAt: 0,
+      notBefore: 0,
+      retryCount: 0,
+      pendingAddedCount: 0,
+      pendingNormalizedCount: 0,
+      warnedLimit: false,
+      warnedHost: false,
+      waitingForHostPermission: false,
+      warnedCircuit: false,
+      warnedSave: false
+    };
+    return youtubeChannelSession;
+  }
+
+  function youtubeChannelsContext(cache = null, { allowHidden = false } = {}) {
+    if (window.top !== window || SITE !== "youtube" || !ready || contextInvalidated ||
+        (!allowHidden && document.hidden) || youtubeNavigating ||
+        !D.youtubeWhitelistChannelsEnabled?.(state?.settings) ||
+        !D.parseYoutubeChannelFeedUrl?.(location.href)) {
+      return null;
+    }
+    const browses = [...document.querySelectorAll(YT_CHANNELS_BROWSE)]
+      .filter(node => !node.hasAttribute("hidden") &&
+        !node.closest('ytd-guide-renderer,ytd-mini-guide-renderer,tp-yt-paper-dialog,ytd-popup-container') &&
+        notHiddenInTree(node, { cache }));
+    return browses.length === 1 ? { root: browses[0] } : null;
+  }
+
+  function youtubeChannelNameEl(cell) {
+    for (const sel of ["ytd-channel-name #text", "#channel-title yt-formatted-string", "#channel-title"]) {
+      const node = [...cell.querySelectorAll(sel)]
+        .find(n => n.closest("ytd-channel-renderer") === cell);
+      if (node) return node;
+    }
+    return null;
+  }
+
+  function youtubeSubscribedButton(cell, cache = null) {
+    const visibleButtons = [...cell.querySelectorAll('button,tp-yt-paper-button,[role="button"]')]
+      .filter(btn => {
+        const wrapper = btn.closest(YT_SUBSCRIBE_UI);
+        return wrapper?.closest("ytd-channel-renderer") === cell &&
+          btn.closest("ytd-channel-renderer") === cell &&
+          elementVisible(btn, cache);
+      });
+    // role="button" ラッパーと内側の実ボタンを二重に数えない。
+    const controls = visibleButtons.filter(btn =>
+      !visibleButtons.some(other => other !== btn && btn.contains(other)));
+    const primary = controls.filter(btn => !btn.closest(YT_NOTIFICATION_UI));
+    const notify = controls.filter(btn => btn.closest(YT_NOTIFICATION_UI));
+
+    const norm = v => String(v ?? "").normalize("NFKC").replace(/\s+/gu, " ").trim();
+    const rawChannelName = norm(youtubeChannelNameEl(cell)?.textContent);
+    const stripName = s => (rawChannelName.length >= 2 && s ? norm(s.split(rawChannelName).join(" ")) : s);
+    const aria = btn => stripName(norm(btn.getAttribute("aria-label")));
+    const positive = s => Boolean(s) && (
+      /^(?:登録済み|Subscribed)$/iu.test(s) ||
+      /(?:チャンネル)?登録を?解除/u.test(s) ||
+      /\bunsubscribe\b/iu.test(s)
+    );
+    const negative = s => Boolean(s) && (
+      /^(?:チャンネル登録|Subscribe)$/iu.test(s) ||
+      /(?:未登録|not subscribed)/iu.test(s) ||
+      /^Subscribe to\b/iu.test(s) ||
+      (!/解除|\bunsubscribe\b/iu.test(s) && /にチャンネル登録(?:する)?$/u.test(s))
+    );
+    const wrapperStates = (node) => {
+      const states = [];
+      for (let p = node.parentElement; p && p !== cell; p = p.parentElement) {
+        if (p.matches?.(YT_SUBSCRIBE_UI) && p.hasAttribute("subscribed")) {
+          states.push((p.getAttribute("subscribed") ?? "").trim().toLowerCase());
+        }
+      }
+      return states;
+    };
+
+    if (primary.length === 1) {
+      const [btn] = primary;
+      const labels = [norm(btn.textContent), aria(btn)];
+      const states = wrapperStates(btn);
+      if (states.includes("false") || labels.some(negative)) return null;
+      return labels.some(positive) || states.some(v => v === "" || v === "true") ? btn : null;
+    }
+    if (primary.length > 1 || notify.length !== 1) return null;
+
+    // 実 YouTube の subscribe-button-invisible 時は #subscribe-button-shape が invisible になり、
+    // #notification-preference-button 内の「登録済み」/「Subscribed」ピルが表示される。
+    // 誤登録防止のため、ja/en 以外のラベルでは自動登録しない（安全側）。
+    const [pill] = notify;
+    const states = wrapperStates(pill);
+    if (states.includes("false")) return null;
+    const pillLabels = [norm(pill.textContent), aria(pill)];
+    if (pillLabels.some(negative)) return null;
+    const subscribedWrapper = pill.closest(YT_SUBSCRIBE_UI);
+    const hiddenPrimary = [...(subscribedWrapper?.querySelectorAll('button,tp-yt-paper-button,[role="button"]') || [])]
+      .filter(btn => !btn.closest(YT_NOTIFICATION_UI));
+    const hiddenLabels = hiddenPrimary.flatMap(btn => [norm(btn.textContent), aria(btn)]);
+    if (hiddenLabels.some(negative)) return null;
+    const hasWrapperSub = states.some(v => v === "" || v === "true");
+    if (!hasWrapperSub && !pillLabels.some(positive)) return null;
+    return positive(pillLabels[0]) || hiddenLabels.some(positive) ? pill : null;
+  }
+
+  function youtubeCellHit(cell, node) {
+    if (document.hidden || (document.visibilityState && document.visibilityState !== "visible")) return false;
+    const vw = window.innerWidth || document.documentElement?.clientWidth || 0;
+    const vh = window.innerHeight || document.documentElement?.clientHeight || 0;
+    if (vw <= 0 || vh <= 0) return false;
+    const cRect = cell.getBoundingClientRect();
+    const minL = cRect.width > 0 && cRect.height > 0 ? Math.max(0, cRect.left) : 0;
+    const minT = cRect.width > 0 && cRect.height > 0 ? Math.max(0, cRect.top) : 0;
+    const maxR = cRect.width > 0 && cRect.height > 0 ? Math.min(vw, cRect.right) : vw;
+    const maxB = cRect.width > 0 && cRect.height > 0 ? Math.min(vh, cRect.bottom) : vh;
+    return [...node.getClientRects()].some(r => {
+      const l = Math.max(minL, r.left), t = Math.max(minT, r.top);
+      const right = Math.min(maxR, r.right), bottom = Math.min(maxB, r.bottom);
+      if (right <= l || bottom <= t) return false;
+      if (typeof document.elementFromPoint !== "function") return true;
+      const hit = document.elementFromPoint((l + right) / 2, (t + bottom) / 2);
+      return !hit || cell.contains(hit);
+    });
+  }
+
+  function youtubeChannelCellItem(cell, root, cache = null) {
+    if (!cell) return null;
+    if (cell.closest(YT_CHANNELS_BROWSE) !== root ||
+        cell.parentElement?.closest("ytd-channel-renderer") ||
+        cell.closest('ytd-guide-renderer,ytd-mini-guide-renderer,tp-yt-paper-dialog,ytd-popup-container,ytd-ad-slot-renderer,[is-ad]') ||
+        cell.querySelector('ytd-ad-slot-renderer,[is-ad]') ||
+        !notHiddenInTree(cell, { cache })) {
+      return null;
+    }
+    const button = youtubeSubscribedButton(cell, cache);
+    if (!button) return null;
+
+    const anchors = [...cell.querySelectorAll(
+      "a#main-link[href],a#channel-title[href],#channel-title a[href]," +
+      "ytd-channel-name a[href],a#avatar-section[href],#avatar-section a[href]"
+    )].filter(anchor => anchor.closest("ytd-channel-renderer") === cell &&
+      !anchor.closest("#description") && notHiddenInTree(anchor, { cache }));
+    const anchorRectNodes = anchors.filter(anchor =>
+      [...anchor.getClientRects()].some(r => r.width > 0 && r.height > 0));
+    const hitNodes = anchorRectNodes.length ? anchorRectNodes
+      : [...cell.querySelectorAll("#channel-title,ytd-channel-name"), button]
+          .filter(node => node && node.closest("ytd-channel-renderer") === cell && notHiddenInTree(node, { cache }));
+    if (!hitNodes.some(node => youtubeCellHit(cell, node))) return null;
+
+    const ids = new Set();
+    const handles = new Set();
+    for (const anchor of anchors) {
+      const raw = anchor.getAttribute("href");
+      if (!raw) continue;
+      let resolved;
+      try { resolved = new URL(raw, location.href); } catch { continue; }
+      if (resolved.origin !== location.origin) continue;
+      const key = D.parseYoutubeCreatorPath?.(resolved.href);
+      if (!key) return null;
+      if (key.startsWith("/channel/")) ids.add(key);
+      else handles.add(key);
+    }
+    if (ids.size > 1 || handles.size > 1 || ids.size + handles.size === 0) return null;
+    const keys = [...ids, ...handles];
+    const nameEl = youtubeChannelNameEl(cell);
+    const name = D.channelName(nameEl?.textContent || "");
+    return { key: keys[0], keys, name };
+  }
+
+  function scheduleYoutubeChannelFlush(session, delayOverride = null) {
+    if (contextInvalidated || !session.pending.size || session.inFlight.size) return;
+    const now = Date.now();
+    const waitMs = Math.max(
+      delayOverride !== null ? Math.max(0, delayOverride) : Math.max(
+        0,
+        Math.min(
+          YOUTUBE_CHANNEL_IDLE_MS,
+          (session.firstQueuedAt + YOUTUBE_CHANNEL_MAX_WAIT_MS) - now
+        ),
+        (session.lastSentAt + YOUTUBE_CHANNEL_SEND_GAP_MS) - now
+      ),
+      (session.notBefore || 0) - now
+    );
+    clearTimeout(session.timer);
+    session.timer = setTimeout(() => {
+      session.timer = 0;
+      if (youtubeChannelSession === session) void flushYoutubeChannelWhitelist(session);
+    }, waitMs);
+  }
+
+  async function flushYoutubeChannelWhitelist(session) {
+    if (checkRoute() || youtubeChannelSession !== session || contextInvalidated ||
+        document.hidden || session.inFlight.size || !session.pending.size) return;
+    const ctx = youtubeChannelsContext();
+    if (!ctx) {
+      resetYoutubeChannelsWhitelist();
+      return;
+    }
+
+    const batch = [];
+    for (const item of session.pending.values()) {
+      batch.push(item);
+      if (batch.length >= YOUTUBE_CHANNEL_BATCH_SIZE) break;
+    }
+    for (const item of batch) {
+      session.pending.delete(item.key);
+      session.inFlight.set(item.key, item);
+    }
+    if (!session.pending.size) session.firstQueuedAt = 0;
+    session.lastSentAt = Date.now();
+    const sentGeneration = generation;
+    const sentGrantEpoch = youtubeHostGrantEpoch;
+
+    let reply;
+    try {
+      reply = await ask("addYoutubeSubscribedWhitelistBatch", {
+        sessionId: session.id,
+        url: location.href,
+        items: batch.map(({ keys, name }) => ({ keys, name }))
+      });
+    } catch {
+      reply = null;
+    }
+
+    if (contextInvalidated || youtubeChannelSession !== session) return;
+    if (generation !== sentGeneration) {
+      resetYoutubeChannelsWhitelist();
+      return;
+    }
+    for (const item of batch) session.inFlight.delete(item.key);
+
+    if (reply?.ok) {
+      const data = reply.data;
+      if (data?.disabled) {
+        accept(data);
+        resetYoutubeChannelsWhitelist();
+        return;
+      }
+      const heldKeys = new Set(data?.policyHeldKeys || []);
+      const heldAt = youtubeBlackHandleStamp(data?.black);
+      const recheckAt = Date.now() + YOUTUBE_POLICY_RECHECK_MS;
+      const retryableSet = new Set(data?.retryableKeys || []);
+      let reQueued = false;
+      for (const item of batch) {
+        if (heldKeys.has(item.key)) {
+          session.policyHeld.set(item.key, { stamp: heldAt, recheckAt });
+          continue;
+        }
+        if (!retryableSet.has(item.key)) {
+          session.handled.add(item.key);
+        } else if (data?.circuitOpen || session.retryCount < YOUTUBE_CHANNEL_RETRY_LIMIT) {
+          if (!session.handled.has(item.key)) {
+            session.pending.set(item.key, item);
+            if (!data?.circuitOpen) reQueued = true;
+          }
+        } else {
+          session.handled.add(item.key);
+        }
+      }
+      if (data) accept(data);
+      if (heldKeys.size && heldAt !== youtubeBlackHandleStamp(state?.black)) schedule();
+      if (!retryableSet.size) session.retryCount = 0;
+      else if (reQueued) {
+        session.retryCount++;
+        if (!session.firstQueuedAt && session.pending.size) session.firstQueuedAt = Date.now();
+      }
+      const addedCount = data?.addedKeys?.length || 0;
+      const normCount = data?.normalizedKeys?.length || 0;
+      if (addedCount > 0 || normCount > 0) {
+        session.pendingAddedCount += addedCount;
+        session.pendingNormalizedCount += normCount;
+        if (!session.toastTimer) {
+          session.toastTimer = setTimeout(() => {
+            session.toastTimer = 0;
+            const addedTotal = session.pendingAddedCount;
+            const normTotal = session.pendingNormalizedCount;
+            session.pendingAddedCount = 0;
+            session.pendingNormalizedCount = 0;
+            if (!contextInvalidated && !document.hidden) {
+              if (addedTotal > 0 && normTotal > 0) {
+                showToast(`登録チャンネル ${addedTotal} 件を「常に許可」に追加、${normTotal} 件を ID に統合しました。`, null, false);
+              } else if (addedTotal > 0) {
+                showToast(`登録チャンネル ${addedTotal} 件を「常に許可」に追加しました。`, null, false);
+              } else if (normTotal > 0) {
+                showToast(`登録チャンネル ${normTotal} 件を ID に統合しました。`, null, false);
+              }
+            }
+          }, 800);
+        }
+      }
+      if (data?.limitSkippedKeys?.length && !session.warnedLimit) {
+        session.warnedLimit = true;
+        showToast("「常に許可」の自動追加上限に達したため、一部を追加できませんでした。");
+      }
+      if (data?.circuitOpen) {
+        if (!session.warnedCircuit) {
+          session.warnedCircuit = true;
+          showToast("YouTube の読み込み制限中のため、登録チャンネルの自動追加を一時休止しています。");
+        }
+        const now = Date.now();
+        const retryAt = data.circuitRetryAt > now
+          ? Math.min(now + 300000, Math.max(now + 5000, data.circuitRetryAt))
+          : now + 60000;
+        session.notBefore = Math.max(session.notBefore || 0, retryAt);
+        if (session.pending.size) scheduleYoutubeChannelFlush(session);
+        return;
+      }
+      if (session.pending.size) {
+        if (reQueued) {
+          const delay = 2000 * session.retryCount;
+          session.notBefore = Math.max(session.notBefore || 0, Date.now() + delay);
+          scheduleYoutubeChannelFlush(session, delay);
+        } else {
+          scheduleYoutubeChannelFlush(session);
+        }
+      }
+      return;
+    }
+
+    if (reply?.code === "HOST_PERMISSIONS_MISSING") {
+      for (const item of batch) {
+        if (!session.handled.has(item.key)) session.pending.set(item.key, item);
+      }
+      if (!session.firstQueuedAt && session.pending.size) session.firstQueuedAt = Date.now();
+      if (youtubeHostGrantEpoch !== sentGrantEpoch) {
+        if (!document.hidden && session.pending.size) scheduleYoutubeChannelFlush(session, 0);
+        return;
+      }
+      if (!session.warnedHost) {
+        session.warnedHost = true;
+        showToast("YouTube へのアクセスが許可されていないため、チャンネル ID を確認できません。ポップアップから許可してください。");
+      }
+      session.waitingForHostPermission = true;
+      session.notBefore = Math.max(session.notBefore || 0, Date.now() + 30000);
+      if (session.pending.size) scheduleYoutubeChannelFlush(session);
+      return;
+    }
+    if (reply?.code === "RETRY_LATER") {
+      for (const item of batch) {
+        if (!session.handled.has(item.key)) session.pending.set(item.key, item);
+      }
+      if (!session.firstQueuedAt && session.pending.size) session.firstQueuedAt = Date.now();
+      session.notBefore = Math.max(session.notBefore || 0, Date.now() + 5000);
+      if (session.pending.size) scheduleYoutubeChannelFlush(session);
+      return;
+    }
+    if (["INVALID", "FORBIDDEN", "STALE"].includes(reply?.code)) {
+      resetYoutubeChannelsWhitelist();
+      return;
+    }
+
+    for (const item of batch) {
+      if (!session.handled.has(item.key)) session.pending.set(item.key, item);
+    }
+    if (!session.firstQueuedAt && session.pending.size) session.firstQueuedAt = Date.now();
+    if (session.retryCount < YOUTUBE_CHANNEL_RETRY_LIMIT) {
+      session.retryCount++;
+      const delay = 2000 * session.retryCount;
+      session.notBefore = Math.max(session.notBefore || 0, Date.now() + delay);
+      scheduleYoutubeChannelFlush(session, delay);
+    } else {
+      if (!session.warnedSave) {
+        session.warnedSave = true;
+        showToast("登録チャンネルの自動許可を保存できませんでした。");
+      }
+      session.retryCount = 0;
+      session.notBefore = Math.max(session.notBefore || 0, Date.now() + 60000);
+      if (session.pending.size) scheduleYoutubeChannelFlush(session);
+    }
+  }
+
+  function scanYoutubeChannels(cache = null) {
+    if (SITE !== "youtube") return false;
+    const onPage = Boolean(D.parseYoutubeChannelFeedUrl?.(location.href));
+    if (!onPage || !D.youtubeWhitelistChannelsEnabled?.(state?.settings)) {
+      resetYoutubeChannelsWhitelist();
+      return onPage;
+    }
+    const ctx = youtubeChannelsContext(cache);
+    if (!ctx) return true;
+
+    const session = ensureYoutubeChannelSession();
+    const now = Date.now();
+    const currentBlackHandleStamp = youtubeBlackHandleStamp(state?.black);
+    let added = false;
+    for (const cell of ctx.root.querySelectorAll("ytd-channel-renderer")) {
+      const item = youtubeChannelCellItem(cell, ctx.root, cache);
+      if (!item) continue;
+      if (item.keys.some(k => D.own(state.black, k))) {
+        session.policyHeld.delete(item.key);
+        session.handled.add(item.key);
+        continue;
+      }
+      const idKey = item.keys.find(k => k.startsWith("/channel/"));
+      const hasLegacyHandle = item.keys.some(k => k !== idKey && D.own(state.white, k));
+      if (idKey && D.own(state.white, idKey) && !hasLegacyHandle) {
+        session.policyHeld.delete(item.key);
+        session.handled.add(item.key);
+        continue;
+      }
+      const held = session.policyHeld.get(item.key);
+      if (held) {
+        if (held.stamp === currentBlackHandleStamp && now < held.recheckAt &&
+            !item.keys.some(k => k.startsWith("/@"))) {
+          continue;
+        }
+        session.policyHeld.delete(item.key);
+      }
+      if (session.handled.has(item.key) || session.pending.has(item.key) || session.inFlight.has(item.key)) {
+        continue;
+      }
+      if (session.handled.size + session.policyHeld.size + session.pending.size + session.inFlight.size >= YOUTUBE_CHANNEL_SESSION_LIMIT) {
+        if (!session.warnedLimit) {
+          session.warnedLimit = true;
+          showToast("このページでの自動追加上限に達しました。");
+        }
+        break;
+      }
+      if (!session.firstQueuedAt) session.firstQueuedAt = Date.now();
+      session.pending.set(item.key, item);
+      added = true;
+    }
+    if (added && !session.inFlight.size) scheduleYoutubeChannelFlush(session);
+    return true;
+  }
 
   function el(tag, className, text) {
     const element = document.createElement(tag);
@@ -74,18 +1429,47 @@
     return element;
   }
 
+  const NON_TOAST_HOST = new Set(["VIDEO", "AUDIO", "IFRAME", "FRAME", "CANVAS", "IMG", "EMBED", "OBJECT"]);
+
+  function toastHost() {
+    const fullscreen = document.fullscreenElement;
+    if (!fullscreen) return document.body;
+    // replaced elements / iframe / 非 XHTML 要素の全画面ではトップ文書の子要素が描画されないため OS 通知へ回す。
+    if (fullscreen.namespaceURI !== "http://www.w3.org/1999/xhtml" || NON_TOAST_HOST.has(fullscreen.tagName)) {
+      return null;
+    }
+    return fullscreen;
+  }
+
   function showToast(message, entry, warning = true) {
     if (warning) console.warn("[LFilter]", message, entry ? JSON.stringify(entry) : "");
-    if (!document.body) return;
+    const host = toastHost();
+    if (!host) return false;
     if (!toast?.isConnected) {
       toast = el("div", "sn-toast");
       toast.setAttribute("role", "status");
-      document.body.append(toast);
     }
+    if (toast.parentElement !== host) host.append(toast);
     toast.textContent = message;
     clearTimeout(toastTimer);
-    toastTimer = setTimeout(() => toast?.remove(), 4500);
+    toastToken = ++toastSeq;
+    toastTimer = setTimeout(() => {
+      toastTimer = 0;
+      toastToken = 0;
+      toast?.remove();
+    }, 4500);
+    return true;
   }
+
+  document.addEventListener("fullscreenchange", () => {
+    const host = toastHost();
+    if (!host) {
+      toast?.remove();
+      return;
+    }
+    if (toast?.isConnected && toast.parentElement !== host) host.append(toast);
+    if (xFeedback) flushManualXNotices();
+  }, listenerOptions);
 
   async function ask(type, payload = {}) {
     if (contextInvalidated) return { ok: false, code: "UNREACHABLE" };
@@ -108,6 +1492,7 @@
         clearInterval(routeTimer);
         observer.disconnect();
         feedback?.destroy();
+        xFeedback?.destroy?.();
         clearAll();
         pageListeners.abort();
         remote = new WeakMap();
@@ -119,12 +1504,20 @@
 
   function accept(data) {
     if (!data || data.rev < (state?.rev ?? 0)) return;
+    const prevYoutubeBlack = SITE === "youtube" ? youtubeBlackHandleStamp(state?.black) : "";
     if (!state || data.settingsRev !== state.settingsRev) {
       autoFailures.clear();
       remote = new WeakMap();
     }
     if (state?.rev !== data.rev) feedback?.cancel();
     state = data;
+    if (xFeedback) reconcileXActions();
+    if (followingSession && !D.xWhitelistFollowingEnabled(state.settings)) resetFollowingWhitelist();
+    if (youtubeChannelSession && !D.youtubeWhitelistChannelsEnabled?.(state.settings)) resetYoutubeChannelsWhitelist();
+    if (SITE === "youtube" && youtubeChannelSession?.policyHeld.size &&
+        prevYoutubeBlack !== youtubeBlackHandleStamp(state.black)) {
+      schedule();
+    }
     if (!D.enabled(state.settings, SITE)) {
       clearAll();
       clearDiagnostic();
@@ -165,14 +1558,113 @@
   }
 
   W.runtime.onMessage.addListener((message, sender, respond) => {
-    if (sender.id === W.runtime.id && !sender.tab) {
-      if (message?.type === "contextListMoved") {
-        showToast("指定したリストに移動しました。", null, false);
-        return false;
+    if (sender.id === W.runtime.id && !sender.tab &&
+        message?.type === "verifyXFollowingSession") {
+      const s = followingSession;
+      respond?.({
+        valid: Boolean(
+          SITE === "x" && !xActionPageAway &&
+          s && s.id === message.sessionId && s.generation === generation &&
+          s.owner === message.owner && location.href === message.url &&
+          xFollowingContext({ allowHidden: true })?.owner === message.owner
+        ),
+        hidden: Boolean(document.hidden)
+      });
+      return false;
+    }
+    if (sender.id === W.runtime.id && !sender.tab &&
+        message?.type === "executeXFinalClick") {
+      const fn = typeof message.nonce === "string" ? pendingFinalClicks.get(message.nonce) : null;
+      if (fn) pendingFinalClicks.delete(message.nonce);
+      const committed = Boolean(
+        fn && Number.isSafeInteger(message.deadline) && Date.now() < message.deadline && fn()
+      );
+      if (committed) {
+        const now = Date.now();
+        for (const [key, exp] of executedFinalClicks) {
+          if (exp <= now || executedFinalClicks.size >= 32) executedFinalClicks.delete(key);
+        }
+        executedFinalClicks.set(message.nonce, Math.max(message.deadline, now) + 60000);
       }
-      if (message?.type === "contextListFailed") {
-        showToast(message.code === "INVALID" ? "このリンクはリスト登録の対象外です" :
-          "リストの保存に失敗しました", null, false);
+      respond?.({ committed });
+      return false;
+    }
+    if (sender.id === W.runtime.id && !sender.tab &&
+        message?.type === "revokeXFinalClick") {
+      const nonce = typeof message.nonce === "string" ? message.nonce : "";
+      if (nonce) pendingFinalClicks.delete(nonce);
+      const exp = nonce ? executedFinalClicks.get(nonce) : 0;
+      const executed = Boolean(nonce && executedFinalClicks.delete(nonce) && exp > Date.now());
+      respond?.({ revoked: !executed, executed });
+      return false;
+    }
+    if (sender.id === W.runtime.id && !sender.tab &&
+        message?.type === "verifyYoutubeChannelsSession") {
+      respond?.({
+        valid: Boolean(
+          youtubeChannelSession &&
+          youtubeChannelSession.id === message.sessionId &&
+          message.url === location.href &&
+          youtubeChannelsContext(null, { allowHidden: true }) &&
+          !contextInvalidated && !youtubeNavigating
+        ),
+        hidden: Boolean(document.hidden)
+      });
+      return false;
+    }
+    if (sender.id === W.runtime.id && !sender.tab &&
+        message?.type === "hostPermissionsGranted") {
+      if (SITE === "youtube") youtubeHostGrantEpoch++;
+      if (SITE === "youtube" && youtubeChannelSession?.waitingForHostPermission) {
+        youtubeChannelSession.waitingForHostPermission = false;
+        youtubeChannelSession.notBefore = 0;
+        if (!document.hidden && youtubeChannelSession.pending.size && !youtubeChannelSession.inFlight.size) {
+          scheduleYoutubeChannelFlush(youtubeChannelSession, 0);
+        }
+      }
+      return false;
+    }
+    if (sender.id === W.runtime.id && !sender.tab &&
+        message?.type === "xBlacklistAction") {
+      if (!xFeedback) debugXActionSkip("receive", "feedback-unavailable");
+      else receiveXAction(message);
+      return false;
+    }
+    if (sender.id === W.runtime.id && !sender.tab &&
+        message?.type === "xBlacklistActionSkipped") {
+      const reason =
+        !xFeedback ? "feedback-unavailable" :
+        contextInvalidated ? "context-invalidated" :
+        message.url !== location.href ? "url-mismatch" :
+        (typeof message.handle !== "string" || D.listKey("x", message.handle) !== message.handle) ? "invalid-handle" :
+        (message.action !== "mute" && message.action !== "block") ? "invalid-action" :
+        null;
+      if (reason === null) notifyXActionFallback({ handle: message.handle, action: message.action, auto: true });
+      else debugXActionSkip("fallback", reason);
+      return false;
+    }
+    if (sender.id === W.runtime.id && !sender.tab) {
+      let code;
+      if (message?.type === "contextListResult") {
+        code = message.code;
+      } else if (message?.type === "contextListMoved") {
+        code = "MOVED";
+      } else if (message?.type === "contextListFailed") {
+        code = ["INVALID", "VIDEO_CHANNEL_UNRESOLVED", "RETRY_LATER", "HOST_PERMISSIONS_MISSING"]
+          .includes(message.code) ? message.code : "SAVE_FAILED";
+      }
+      const text = D.contextListText(code, message?.label, {
+        bucket: message?.bucket,
+        partial: message?.partial
+      });
+      if (text) {
+        if (message.type === "contextListResult" &&
+            typeof message.pageUrl === "string" && message.pageUrl !== location.href) {
+          respond?.({ shown: false });
+          return false;
+        }
+        const shown = document.visibilityState === "visible" && showToast(text, null, false);
+        if (message.type === "contextListResult") respond?.({ shown });
         return false;
       }
     }
@@ -194,6 +1686,7 @@
   }
 
   function checkRoute() {
+    if (SITE === "x") syncManualXUrl();
     const next = routeKey();
     if (route === next) return false;
     route = next;
@@ -230,10 +1723,13 @@
           change.attributeName === "data-video-id")) maintainFeedbackHolds();
       feedback.observe();
     }
+    const onChannelsFeed = SITE === "youtube" && Boolean(D.parseYoutubeChannelFeedUrl?.(location.href));
     if (changes.some((change) => {
       if (ownNode(change.target)) return false;
       if (change.attributeName === "class" || change.attributeName === "style")
         return Boolean(change.target.closest("article"));
+      if (SITE === "youtube" && YT_CHANNEL_ATTRS.has(change.attributeName))
+        return onChannelsFeed && Boolean(change.target.closest?.(YT_CHANNELS_BROWSE));
       if (change.type !== "childList") return true;
       return [...change.addedNodes, ...change.removedNodes].some((node) => !ownNode(node));
     })) schedule();
@@ -243,33 +1739,108 @@
     attributeFilter: [
       "href", "hidden", "aria-hidden", "aria-expanded", "open", "expanded",
       "is-active", "active", "video-id", "data-video-id", "lang",
-      ...(SITE === "x" ? ["class", "style"] : [])
+      ...(SITE === "x" ? ["class", "style", "data-testid", "aria-selected"] : []),
+      ...(SITE === "youtube" ? ["subscribed", "subscribe-button-invisible", "invisible",
+        "aria-label", "aria-pressed", "page-subtype", "id", "role"] : [])
     ]
   });
   const routeTimer = setInterval(checkRoute, D.LIMIT.routePoll);
   addEventListener("popstate", checkRoute, listenerOptions);
   addEventListener("scroll", schedule, { ...listenerOptions, passive: true });
-  if (SITE === "note" || SITE === "x") addEventListener("resize", schedule, { ...listenerOptions, passive: true });
+  if (SITE === "x" || SITE === "youtube") document.addEventListener("scroll", schedule, { ...listenerOptions, capture: true, passive: true });
+  if (SITE === "note" || SITE === "x" || SITE === "youtube") addEventListener("resize", schedule, { ...listenerOptions, passive: true });
+  if (SITE === "youtube") {
+    addEventListener("yt-navigate-start", () => {
+      youtubeNavigating = true;
+      clearTimeout(youtubeNavigatingTimer);
+      youtubeNavigatingTimer = setTimeout(() => {
+        youtubeNavigatingTimer = 0;
+        if (youtubeNavigating) {
+          youtubeNavigating = false;
+          checkRoute();
+          schedule();
+        }
+      }, 10000);
+      youtubeNavigatingTimer?.unref?.();
+      resetYoutubeChannelsWhitelist();
+      feedback?.cancel();
+    }, listenerOptions);
+    addEventListener("pagehide", () => {
+      clearTimeout(youtubeNavigatingTimer);
+      youtubeNavigatingTimer = 0;
+      feedback?.cancel();
+      resetYoutubeChannelsWhitelist();
+    }, listenerOptions);
+  }
   if (feedback) {
     for (const type of ["pointerdown", "keydown", "click", "contextmenu"]) {
       document.addEventListener(type, feedback.userInput, { ...listenerOptions, capture: true });
     }
-    addEventListener("yt-navigate-start", () => {
-      youtubeNavigating = true;
-      feedback.cancel();
+  }
+  if (xFeedback) {
+    addEventListener("keydown", event => {
+      if (!event.isTrusted || !xFeedback.ownsFocus?.()) return;
+      const ctl = event.ctrlKey || event.metaKey || event.altKey || /^F\d{1,2}$/.test(event.key);
+      if (!ctl) {
+        event.preventDefault();
+        event.stopImmediatePropagation();
+      }
+      xActionQuietUntil = Date.now() + X_ACTION_INPUT_GRACE;
+      xFeedback.noteInput?.(event.target);
+      xFeedback.cancel(true);
+      if (pendingXActions.size) wakeXActions(X_ACTION_INPUT_GRACE);
+    }, { ...listenerOptions, capture: true });
+    for (const type of ["pointerdown", "keydown", "click", "contextmenu", "wheel", "touchstart"]) {
+      document.addEventListener(type, noteXActionInput, { ...listenerOptions, capture: true, passive: true });
+    }
+    addEventListener("hashchange", checkRoute, listenerOptions);
+    window.navigation?.addEventListener?.("currententrychange", checkRoute, listenerOptions);
+    addEventListener("pagehide", () => {
+      xActionPageAway = true;
+      cancelXAction();
+      resetFollowingWhitelist();
     }, listenerOptions);
-    addEventListener("pagehide", () => feedback.cancel(), listenerOptions);
   }
   addEventListener("yt-navigate-finish", () => {
+    clearTimeout(youtubeNavigatingTimer);
+    youtubeNavigatingTimer = 0;
     youtubeNavigating = false;
     checkRoute();
     schedule();
   }, listenerOptions);
-  addEventListener("pageshow", () => { youtubeNavigating = false; checkRoute(); refresh(); }, listenerOptions);
+  addEventListener("pageshow", () => {
+    clearTimeout(youtubeNavigatingTimer);
+    youtubeNavigatingTimer = 0;
+    youtubeNavigating = false;
+    xActionPageAway = false;
+    checkRoute();
+    refresh();
+    if (xFeedback && !document.hidden) resumeXActions();
+  }, listenerOptions);
   addEventListener("focus", () => { checkRoute(); refresh(); }, listenerOptions);
   document.addEventListener("visibilitychange", () => {
-    if (document.hidden) feedback?.cancel();
-    else { checkRoute(); refresh(); }
+    if (document.hidden) {
+      feedback?.cancel();
+      suspendXActions();
+      if (followingSession) {
+        clearTimeout(followingSession.timer);
+        followingSession.timer = 0;
+      }
+      if (youtubeChannelSession) {
+        clearTimeout(youtubeChannelSession.timer);
+        youtubeChannelSession.timer = 0;
+      }
+    } else {
+      checkRoute();
+      refresh();
+      resumeXActions();
+      if (followingSession?.pending.size && !followingSession.inFlight.size) {
+        scheduleFollowingFlush(followingSession);
+      }
+      if (youtubeChannelSession?.pending.size && !youtubeChannelSession.inFlight.size) {
+        scheduleYoutubeChannelFlush(youtubeChannelSession);
+      }
+    }
   }, listenerOptions);
 
   function readEvidence(root) {
@@ -810,6 +2381,9 @@
 
   function clearAll() {
     feedback?.cancel();
+    cancelXAction();
+    resetFollowingWhitelist();
+    resetYoutubeChannelsWhitelist();
     feedbackHolds.clear();
     for (const node of UI.keys()) clearTarget(node);
   }
@@ -950,6 +2524,8 @@
     if (SITE === "youtube") {
       const sameOwner = target.aliases?.some(key => verified.aliases?.includes(key));
       payload.channelName = verified.channelName || (sameOwner ? target.channelName : "");
+    } else if (SITE === "x" && typeof location === "object" && typeof location?.href === "string") {
+      payload.url = location.href;
     }
     let response;
     try {
@@ -1084,7 +2660,7 @@
     }
   }
 
-  function diagnosticsFor(list, note) {
+  function diagnosticsFor(list, note, cache = null) {
     let found, textual, anchor;
     let relevant = list;
     if (SITE === "x") {
@@ -1097,12 +2673,15 @@
       textual += list.filter(({ node, body }) => node.tagName !== "ARTICLE" && body).length;
       anchor = [...document.querySelectorAll('a[href*="/status/"]')].some(xPermalink);
     } else if (SITE === "youtube") {
-      const players = document.querySelectorAll("ytd-watch-flexy[video-id],ytd-reel-video-renderer[is-active],ytd-reel-video-renderer[active]");
-      const cards = youtubeCardNodes();
+      const players = [...document.querySelectorAll("ytd-watch-flexy[video-id],ytd-reel-video-renderer[is-active],ytd-reel-video-renderer[active]")]
+        .filter((node) => notHiddenInTree(node, { ignoreOwn: true, cache }));
+      const cards = youtubeCardNodes().filter((card) => notHiddenInTree(card, { ignoreOwn: true, cache }));
+      const cardSet = new Set(cards);
+      relevant = list.filter(item => !item.card || cardSet.has(item.node));
       found = new Set([...players, ...cards]).size;
       textual = players.length;
-      anchor = Boolean(document.querySelector("#movie_player")) ||
-        [...document.querySelectorAll('a[href*="/watch?v="],a[href^="/shorts/"]')].some(videoId);
+      anchor = [...document.querySelectorAll("#movie_player")].some((node) => notHiddenInTree(node, { ignoreOwn: true, cache })) ||
+        [...document.querySelectorAll('a[href*="/watch?v="],a[href^="/shorts/"]')].some((a) => notHiddenInTree(a, { ignoreOwn: true, cache }) && videoId(a));
     } else {
       const detail = /^\/[^/]+\/n\/n[0-9a-f]{12}\/?$/i.test(location.pathname);
       if (detail) relevant = list.filter((item) => item.body);
@@ -1133,12 +2712,16 @@
 
   function scan() {
     if (checkRoute() || !ready || !state || !D.enabled(state.settings, SITE)) return;
+    const cssCache = new WeakMap();
+    const onFollowing = scanFollowing();
+    const onYoutubeChannels = scanYoutubeChannels(cssCache);
     const seen = feedback ? maintainFeedbackHolds() : new Set();
     const held = new Set(seen);
     const feedbackNodes = new Set();
     const note = SITE === "note" ? noteCandidates() : null;
     const visible = targets(note);
-    diagnosticsFor(visible, note);
+    if (onYoutubeChannels || (onFollowing && visible.length === 0)) clearDiagnostic();
+    else diagnosticsFor(visible, note, cssCache);
     for (const target of visible) {
       const { node, key, body } = target;
       if (held.has(node)) continue;
@@ -1195,6 +2778,7 @@
     }
     feedback?.retain(feedbackNodes);
     for (const node of UI.keys()) if (!seen.has(node)) clearTarget(node);
+    if (xFeedback) runPendingXAction(visible);
   }
 
   refresh();

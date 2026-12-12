@@ -33,6 +33,30 @@ html[data-sn-yt-feedback-opening="1"] :is(
 [data-sn-yt-feedback-popup] * {
   pointer-events: none !important;
 }
+[data-sn-hidden="1"][data-sn-x-feedback-anchor] {
+  display: block !important;
+  position: fixed !important;
+  inset: 0 auto auto 0 !important;
+  width: min(560px, 100vw) !important;
+  height: auto !important;
+  margin: 0 !important;
+  opacity: 0 !important;
+}
+[data-sn-x-feedback-anchor],
+[data-sn-x-feedback-anchor] * {
+  pointer-events: none !important;
+}
+html[data-sn-x-feedback-opening="menu"] #layers :is([role="menu"], [data-testid="Dropdown"]),
+html[data-sn-x-feedback-opening="confirm"] #layers :is([role="dialog"], [data-testid="confirmationSheetDialog"]),
+[data-sn-x-feedback-mask] {
+  clip-path: inset(50%) !important;
+  pointer-events: none !important;
+}
+html[data-sn-x-feedback-opening="menu"] #layers :is([role="menu"], [data-testid="Dropdown"]) *,
+html[data-sn-x-feedback-opening="confirm"] #layers :is([role="dialog"], [data-testid="confirmationSheetDialog"]) *,
+[data-sn-x-feedback-mask] * {
+  pointer-events: none !important;
+}
 [data-sn-progress="1"] { outline: 2px solid #ce6c21 !important; outline-offset: -2px !important; }
 [data-sn-debug="black"] {
   outline: 2px dashed #d13232 !important;

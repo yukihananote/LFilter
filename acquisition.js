@@ -102,9 +102,11 @@
     const channel = is(CHANNEL, d.channelId) ? d.channelId :
       is(CHANNEL, m?.externalChannelId) ? m.externalChannelId : "";
     const owner = urlOf(str(m?.ownerProfileUrl), ORIGIN.watch);
-    const handle = owner && owner.origin === ORIGIN.watch &&
-      is(/^\/@[\p{L}\p{M}\p{N}_.-]{1,60}$/u, owner.pathname.normalize("NFKC"))
-      ? owner.pathname.normalize("NFKC").toLowerCase() : "";
+    let ownerPath = owner?.pathname || "";
+    try { ownerPath = decodeURIComponent(ownerPath); } catch {}
+    const handle = owner && owner.hostname === "www.youtube.com" &&
+      is(/^\/@[\p{L}\p{M}\p{N}_.-]{1,60}$/u, ownerPath.normalize("NFKC"))
+      ? ownerPath.normalize("NFKC").toLowerCase() : "";
     const values = [d.shortDescription, p.attributedDescriptionBodyText?.content,
       d.attributedDescriptionBodyText?.content, m?.attributedDescriptionBodyText?.content,
       m?.description?.simpleText];
@@ -760,22 +762,38 @@
 
     async function channelDetails(key) {
       const D = globalThis.LFilterDetector;
-      if (!D?.creatorKeys("youtube", [key]).length || circuit("youtube_html")) return null;
+      if (!D?.creatorKeys("youtube", [key]).length) return null;
+      if (circuit("youtube_html")) return { error: "circuit_open", retryAt: circuit("youtube_html") };
       try {
-        const {data} = await watchQ(() => request("watch", new URL(key, ORIGIN.watch)));
+        const {data} = await watchQ(() => {
+          const end = circuit("youtube_html");
+          if (end) throw failure("circuit_open", 0, end);
+          return request("watch", new URL(key, ORIGIN.watch));
+        });
         const marker = /"channelMetadataRenderer"\s*:\s*(?=\{)/g;
+        let sawCreatorKeys = false;
         for (let index = 0, match; index < 8 && (match = marker.exec(data)); index++) {
           const meta = jsonObjectAt(data, marker.lastIndex);
+          if (!meta) continue;
           const keys = [meta?.channelUrl, meta?.vanityChannelUrl, ...list(meta?.ownerUrls)]
             .map((value) => D.listKey("youtube", value));
           if (is(CHANNEL, meta?.externalId)) keys.push(`/channel/${meta.externalId}`);
+          const creatorKeys = D.creatorKeys("youtube", keys);
+          if (!creatorKeys.length) continue;
+          sawCreatorKeys = true;
           const name = D.channelName(meta?.title);
-          if (keys.includes(key)) return { name, keys: D.creatorKeys("youtube", keys) };
+          if (creatorKeys.includes(key)) return { name, keys: creatorKeys };
         }
+        return sawCreatorKeys ? null : { error: "youtube_channel_html_unverified" };
       } catch (error) {
-        if ([429, 503].includes(error.http)) open("youtube_html", LIMIT.htmlCircuit, error.retryAt);
+        if (error?.message === "circuit_open") return { error: "circuit_open", retryAt: error.retryAt };
+        if ([429, 503].includes(error.http)) {
+          const retryAt = open("youtube_html", LIMIT.htmlCircuit, error.retryAt);
+          return { error: "circuit_open", retryAt };
+        }
+        if (error?.http === 404 || error?.http === 410) return null;
+        return { error: error?.message || "network" };
       }
-      return null;
     }
 
     function youtubeFailure(error, prior) {

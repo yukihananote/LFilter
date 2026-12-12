@@ -1,7 +1,18 @@
 "use strict";
 
 (() => {
-  const LABEL = "チャンネルをおすすめに表示しない";
+  function normalizeLabel(text) {
+    return String(text).normalize("NFKC").replace(/\p{Cf}/gu, "").replace(/\s+/gu, " ").trim();
+  }
+  const labelSet = list => new Set(list.map(normalizeLabel));
+
+  const PRIMARY_LABELS = labelSet([
+    "チャンネルをおすすめに表示しない",
+    "このチャンネルをおすすめに表示しない",
+    "このチャンネルをおすすめしない"
+  ]);
+  // 同じ操作の表記揺れ。複数行に現れた場合は、表記で優劣をつけず見送る。
+  const FALLBACK_LABELS = labelSet(["興味なし", "興味がない", "興味ない", "関心がない", "関心なし"]);
   const ANCHOR = "data-sn-yt-feedback-anchor";
   const POPUP_MASK = "data-sn-yt-feedback-popup";
   const OPENING = "data-sn-yt-feedback-opening";
@@ -28,6 +39,11 @@
   ].join(",");
   const OTHER_POPUP = 'dialog[open],tp-yt-paper-dialog,yt-dialog-view-model,ytd-popup-container [role="listbox"]';
   const ROW = 'ytd-menu-service-item-renderer,yt-list-item-view-model,ytm-menu-service-item-renderer,[role="menuitem"]';
+  const ACTION_ROW = 'ytd-menu-service-item-renderer,ytm-menu-service-item-renderer,[role="menuitem"]';
+  const ITEM_CONTROL = [
+    'button,[role="button"],[role="menuitem"],tp-yt-paper-item,a[href]',
+    ".yt-list-item-view-model__button-or-link,.ytListItemViewModelButtonOrLink"
+  ].join(",");
   const LEGACY_TRIGGER = "yt-icon-button#button,#button-shape,yt-button-shape#button-shape";
   const LEGACY_EXCLUDED = "#top-level-buttons-computed,#flexible-item-buttons,#top-level-buttons";
   const OPEN_LABEL = /^(?:操作メニュー|その他(?:の操作|のオプション)?|アクション メニュー|Action menu|More actions|More options)$/iu;
@@ -75,9 +91,11 @@
 
   function create({ document, style, cardSelector, cardVideo, KeyboardEvent,
     now = Date.now, timer = setTimeout, untimer = clearTimeout, poll = 40,
-    openTimeout = 1000, closeTimeout = 360, userDelay = 550 }) {
+    openTimeout = 1000, closeTimeout = 360, userDelay = 550, report = null }) {
     const queue = new Map();
     const attempted = new WeakMap();
+    // 本番では標準ポーリング約2回分。短い openTimeout でも猶予を確保する。
+    const fallbackGrace = Math.min(80, openTimeout * 2 / 3);
     let wake = null;
     let active = null;
     let userUntil = 0;
@@ -201,7 +219,7 @@
       arm(userDelay);
     }
 
-    function pause(job) {
+    function pause(job, delay = poll) {
       return new Promise(resolve => {
         let id;
         const done = () => {
@@ -211,7 +229,7 @@
           resolve();
         };
         job.signal = done;
-        id = timer(done, poll);
+        id = timer(done, delay);
       });
     }
 
@@ -248,26 +266,31 @@
       return true;
     }
 
-    function hasActionLabel(node) {
-      return node.textContent.replace(/\s+/g, " ").trim() === LABEL;
+    function labelOf(node) {
+      return normalizeLabel(node.textContent);
     }
 
-    function itemFor(popup) {
-      const rows = outermost([...popup.querySelectorAll(ROW)].filter(visible));
-      const matches = rows.filter(hasActionLabel);
+    function disabled(node) {
+      return node.disabled || node.matches(":disabled") ||
+        Boolean(node.closest('[disabled],[aria-disabled="true"],[inert]'));
+    }
+
+    function itemFor(rows, labels) {
+      // 無効行も含めて重複を判定する。見た目が同じ複数行から推測で選ばない。
+      const matches = rows.filter(row => labels.has(labelOf(row)));
       if (matches.length !== 1) return null;
       const row = matches[0];
-      if (row.getAttribute("aria-disabled") === "true" || row.hasAttribute("disabled")) return null;
-      const controlSelector = [
-        'button,[role="menuitem"],tp-yt-paper-item',
-        ".yt-list-item-view-model__button-or-link,.ytListItemViewModelButtonOrLink"
-      ].join(",");
-      const controls = outermost([...row.querySelectorAll(controlSelector)]
-        .filter(control => visible(control) && hasActionLabel(control)));
+      if (disabled(row)) return null;
+
+      const declared = [...row.querySelectorAll(ITEM_CONTROL)];
+      const controls = outermost(declared.filter(visible));
       if (controls.length > 1) return null;
-      const action = controls[0] || row;
-      if (action.disabled || action.hasAttribute("disabled") || action.getAttribute("aria-disabled") === "true") return null;
-      if (action.matches("a[href]") || action.closest("a[href]")) return null;
+      // 子コントロールが非表示または未描画なら、外側の行で代用しない。
+      // 旧サービス項目と明示的な menuitem だけが行自体を操作対象にできる。
+      const action = controls[0] ||
+        (declared.length === 0 && row.matches(ACTION_ROW) ? row : null);
+      if (!action || labelOf(action) !== labelOf(row) || disabled(action)) return null;
+      if (action.closest("a[href]") || action.querySelector("a[href]")) return null;
       return action;
     }
 
@@ -300,6 +323,39 @@
       // メニューが残っている間は pump が次のジョブを開始しない。
     }
 
+    async function selectItem(job, deadline) {
+      let pendingFallback = null;
+      let fallbackAt = deadline;
+      let seen = [];
+      while (live(job) && soleOwned(job)) {
+        const rows = outermost([...job.popup.querySelectorAll(ROW)].filter(visible));
+        seen = rows.map(labelOf);
+        const primary = itemFor(rows, PRIMARY_LABELS);
+        const fallback = primary ? null : itemFor(rows, FALLBACK_LABELS);
+        const checkedAt = now();
+
+        if (fallback !== pendingFallback) {
+          pendingFallback = fallback;
+          fallbackAt = fallback ? Math.min(deadline, checkedAt + fallbackGrace) : deadline;
+        }
+
+        // 第1候補は即決。第2候補は猶予後または期限到達時に、
+        // 同じ走査で第1候補がまだ選べないことを確認してから押す。
+        const action = primary || (fallback && checkedAt >= fallbackAt ? fallback : null);
+        if (action && live(job) && action.isConnected) {
+          job.onCommit();
+          job.committed = true;
+          action.click();
+          return;
+        }
+        if (checkedAt >= deadline) break;
+        await pause(job, Math.max(0, Math.min(poll, deadline - checkedAt, fallbackAt - checkedAt)));
+      }
+      if (!job.committed && !job.cancelled && !job.yielded) {
+        try { report?.(seen); } catch {}
+      }
+    }
+
     async function run(job) {
       try {
         if (!live(job)) return;
@@ -329,18 +385,7 @@
         }
         if (!job.popup || !live(job)) return;
 
-        while (now() < deadline && live(job) && visible(job.popup)) {
-          const open = menus();
-          if (open.length !== 1 || open[0] !== job.popup || otherOpen()) return;
-          const action = itemFor(job.popup);
-          if (action && live(job) && action.isConnected) {
-            job.onCommit();
-            job.committed = true;
-            action.click();
-            return;
-          }
-          await pause(job);
-        }
+        await selectItem(job, deadline);
       } finally {
         try { await cleanup(job); }
         finally {
