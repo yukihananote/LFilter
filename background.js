@@ -1029,6 +1029,24 @@ if (typeof importScripts === "function" && !globalThis.LFilterDetector) {
   const X_FOLLOWING_BATCH_LIMIT = D.LIMIT.followingBatchLimit;
   const X_FOLLOWING_WHITE_LIMIT = 10000;
 
+  function sessionProbeError(error) {
+    const text = String(error?.message || "");
+    return /receiving end does not exist|no tab with id|moved into back\/forward cache/i.test(text)
+      ? "stale" : "busy";
+  }
+
+  async function probeListSession(sender, message) {
+    const opt = sender.documentId ? { documentId: sender.documentId } : { frameId: 0 };
+    try {
+      const ack = await withTimeout(W.tabs.sendMessage(sender.tab.id, message, opt), 1500);
+      if (ack?.valid === false) return "stale";
+      if (ack?.valid !== true) return "busy";
+      return ack.hidden === true ? "hidden" : "live";
+    } catch (error) {
+      return sessionProbeError(error);
+    }
+  }
+
   async function verifyLiveXFollowingTab(sender, { owner, url, sessionId }) {
     if (typeof W.tabs?.get !== "function" || typeof W.tabs?.sendMessage !== "function") return "stale";
     let tab;
@@ -1041,24 +1059,17 @@ if (typeof importScripts === "function" && !globalThis.LFilterDetector) {
         (tab.pendingUrl && tab.pendingUrl !== url)) {
       return "stale";
     }
-    try {
-      const opt = sender.documentId ? { documentId: sender.documentId } : { frameId: 0 };
-      const ack = await withTimeout(W.tabs.sendMessage(sender.tab.id, {
-        type: "verifyXFollowingSession", owner, url, sessionId
-      }, opt), 1500);
-      if (ack?.valid !== true) return "stale";
-      return ack.hidden === true ? "hidden" : "live";
-    } catch {
-      return "stale";
-    }
+    return probeListSession(sender, { type: "verifyXFollowingSession", owner, url, sessionId });
   }
 
   async function requireLiveXFollowingTab(sender, info) {
     const status = await verifyLiveXFollowingTab(sender, info);
-    if (status === "hidden") problem("RETRY_LATER");
+    if (status === "hidden" || status === "busy") problem("RETRY_LATER");
     if (status !== "live") problem("STALE");
   }
 
+  // 一覧ページ上の個別フォロー関係は認証付きページ文脈（top-frame / sessionId / /following URL）から
+  // CS が抽出した候補を信頼し、BG では送信元・セッション検証と既存ブラックリスト保護・上限のみを強制する。
   async function addXFollowingWhitelistBatch(state, site, payload, sender) {
     if (site !== "x" || !sender?.tab || sender.frameId !== 0) problem("FORBIDDEN");
     if (!D.record(payload)) problem("INVALID");
@@ -1227,21 +1238,14 @@ if (typeof importScripts === "function" && !globalThis.LFilterDetector) {
       return "stale";
     }
     if (!tab?.url || !D.parseYoutubeChannelFeedUrl(tab.url)) return "stale";
-    try {
-      const opt = sender.documentId ? { documentId: sender.documentId } : { frameId: 0 };
-      const ack = await withTimeout(W.tabs.sendMessage(sender.tab.id, {
-        type: "verifyYoutubeChannelsSession", sessionId: payload.sessionId, url: payload.url
-      }, opt), 1500);
-      if (ack?.valid !== true) return "stale";
-      return ack.hidden === true ? "hidden" : "live";
-    } catch {
-      return "stale";
-    }
+    return probeListSession(sender, {
+      type: "verifyYoutubeChannelsSession", sessionId: payload.sessionId, url: payload.url
+    });
   }
 
   async function requireLiveYoutubeChannelsTab(sender, payload) {
     const status = await verifyLiveYoutubeChannelsTab(sender, payload);
-    if (status === "hidden") problem("RETRY_LATER");
+    if (status === "hidden" || status === "busy") problem("RETRY_LATER");
     if (status !== "live") problem("STALE");
   }
 
@@ -2006,19 +2010,35 @@ if (typeof importScripts === "function" && !globalThis.LFilterDetector) {
   async function showContextListResult(tab, code, label, options) {
     const text = D.contextListText(code, label, options);
     if (!text) return;
+    const pageUrl = typeof options?.pageUrl === "string" && options.pageUrl ? options.pageUrl : null;
     const message = {
       type: "contextListResult",
       code,
       label,
       ...(options?.bucket ? { bucket: options.bucket } : {}),
-      ...(options?.partial ? { partial: true } : {})
+      ...(options?.partial ? { partial: true } : {}),
+      ...(pageUrl ? { pageUrl } : {})
     };
     if (Number.isInteger(tab?.id) && tab.id >= 0) {
-      try {
-        const reply = await W.tabs.sendMessage(tab.id, message, { frameId: 0 });
-        if (reply?.shown === true) return;
-      } catch {
-        // 未注入のタブ、閉じたタブなどは OS 通知へ回す。
+      let deliverToTab = true;
+      if (pageUrl && typeof W.tabs?.get === "function") {
+        try {
+          const current = await W.tabs.get(tab.id);
+          if (!current || (typeof current.url === "string" && current.url !== pageUrl) ||
+              (typeof current.pendingUrl === "string" && current.pendingUrl && current.pendingUrl !== pageUrl)) {
+            deliverToTab = false;
+          }
+        } catch {
+          deliverToTab = false;
+        }
+      }
+      if (deliverToTab) {
+        try {
+          const reply = await W.tabs.sendMessage(tab.id, message, { frameId: 0 });
+          if (reply?.shown === true) return;
+        } catch {
+          // 未注入のタブ、閉じたタブなどは OS 通知へ回す。
+        }
       }
     }
     try {
@@ -2056,12 +2076,16 @@ if (typeof importScripts === "function" && !globalThis.LFilterDetector) {
   W.contextMenus.onClicked.addListener((info, tab) => {
     if (!["lf-black", "lf-white"].includes(info.menuItemId)) return;
     void (async () => {
+      const pageUrl = typeof info.pageUrl === "string" && info.pageUrl
+        ? info.pageUrl
+        : (typeof tab?.url === "string" && tab.url ? tab.url : null);
+      const notifyOpt = pageUrl ? { pageUrl } : undefined;
       const input = info.linkUrl;
       const videoId = D.youtubeVideoId(input);
       const site = videoId ? "youtube" : D.siteFor(input);
       if (!site || (!videoId && !D.listKey(site, input))) {
         log("CONTEXT_INVALID");
-        await showContextListResult(tab, "INVALID");
+        await showContextListResult(tab, "INVALID", undefined, notifyOpt);
         return;
       }
       const payload = { site, input, bucket: info.menuItemId.slice(3) };
@@ -2074,12 +2098,13 @@ if (typeof importScripts === "function" && !globalThis.LFilterDetector) {
         const code = ["INVALID", "VIDEO_CHANNEL_UNRESOLVED", "RETRY_LATER", "HOST_PERMISSIONS_MISSING"]
           .includes(error?.code) ? error.code : "SAVE_FAILED";
         log(code === "INVALID" ? "CONTEXT_INVALID" : code === "SAVE_FAILED" ? "CONTEXT_SAVE_FAILED" : code);
-        await showContextListResult(tab, code);
+        await showContextListResult(tab, code, undefined, notifyOpt);
         return;
       }
       await showContextListResult(tab, result.listResult, result.label, {
         bucket: result.bucket,
-        partial: result.partial
+        partial: result.partial,
+        ...notifyOpt
       });
     })().catch(() => log("CONTEXT_ACTION_FAILED"));
   });

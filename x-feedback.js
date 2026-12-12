@@ -547,7 +547,7 @@
       ownsFocus() {
         const job = active;
         const el = document.activeElement;
-        if (!job || !job.clicked || job.sent || !el || el === document.body) return false;
+        if (!job || !job.clicked || job.sent || job.cancelled || !el || el === document.body) return false;
         return Boolean(job.menu?.contains?.(el) || job.dialog?.contains?.(el) ||
           (job.opening && el.closest?.(SURFACE)));
       },
@@ -598,6 +598,7 @@
         if (!job) return;
         job.cancelled = true;
         job.yielded ||= yielded;
+        job.cancelWait?.();
         job.wake?.();
       },
 
@@ -610,6 +611,7 @@
         if (job) {
           job.cancelled = true;
           job.yielded = true;
+          job.cancelWait?.();
           job.wake?.();
         }
       }

@@ -508,6 +508,7 @@
             return xActionTargetMatches(job, current) && current.id === id && current.hide === hide;
           },
           async commitClick(runJob, performSyncClick) {
+            if (runJob.cancelled || runJob.yielded) return false;
             const started = Date.now();
             const waitMs = Math.min(3000, runJob.expires - started);
             if (waitMs <= 0) return false;
@@ -519,6 +520,12 @@
             const nonce = globalThis.crypto?.randomUUID?.() || "xclk-" + String(nextXClickNonce++).padStart(6, "0");
             let timer;
             let clicked = false;
+            let finishCancel;
+            const cancelled = new Promise((resolve) => { finishCancel = resolve; });
+            const cancelWait = () => {
+              pendingFinalClicks.delete(nonce);
+              finishCancel({ ok: false, code: "CANCELLED" });
+            };
             pendingFinalClicks.set(nonce, () => {
               pendingFinalClicks.delete(nonce);
               if (Date.now() >= expires || (monoNow && monoNow() >= localDeadline) ||
@@ -529,8 +536,10 @@
               clicked = Boolean(performSyncClick());
               return clicked;
             });
+            runJob.cancelWait = cancelWait;
             try {
               const reply = await Promise.race([
+                cancelled,
                 ask("requestXFinalClick", {
                   rev: runJob.rev,
                   handle: runJob.handle,
@@ -548,6 +557,7 @@
               if (reply?.ok && reply.data) accept(reply.data);
               return clicked || Boolean(reply?.ok && reply.data?.committed);
             } finally {
+              if (runJob.cancelWait === cancelWait) delete runJob.cancelWait;
               clearTimeout(timer);
               pendingFinalClicks.delete(nonce);
             }
@@ -945,6 +955,7 @@
   let youtubeChannelSession = null;
   let nextYoutubeChannelSessionId = 1;
   let youtubeHostGrantEpoch = 0;
+  const YOUTUBE_POLICY_RECHECK_MS = 60 * 60 * 1000;
 
   function resetYoutubeChannelsWhitelist() {
     if (!youtubeChannelSession) return;
@@ -1224,11 +1235,12 @@
       }
       const heldKeys = new Set(data?.policyHeldKeys || []);
       const heldAt = youtubeBlackHandleStamp(data?.black);
+      const recheckAt = Date.now() + YOUTUBE_POLICY_RECHECK_MS;
       const retryableSet = new Set(data?.retryableKeys || []);
       let reQueued = false;
       for (const item of batch) {
         if (heldKeys.has(item.key)) {
-          session.policyHeld.set(item.key, heldAt);
+          session.policyHeld.set(item.key, { stamp: heldAt, recheckAt });
           continue;
         }
         if (!retryableSet.has(item.key)) {
@@ -1365,6 +1377,7 @@
     if (!ctx) return true;
 
     const session = ensureYoutubeChannelSession();
+    const now = Date.now();
     const currentBlackHandleStamp = youtubeBlackHandleStamp(state?.black);
     let added = false;
     for (const cell of ctx.root.querySelectorAll("ytd-channel-renderer")) {
@@ -1382,8 +1395,9 @@
         session.handled.add(item.key);
         continue;
       }
-      if (session.policyHeld.has(item.key)) {
-        if (session.policyHeld.get(item.key) === currentBlackHandleStamp &&
+      const held = session.policyHeld.get(item.key);
+      if (held) {
+        if (held.stamp === currentBlackHandleStamp && now < held.recheckAt &&
             !item.keys.some(k => k.startsWith("/@"))) {
           continue;
         }
@@ -1644,6 +1658,11 @@
         partial: message?.partial
       });
       if (text) {
+        if (message.type === "contextListResult" &&
+            typeof message.pageUrl === "string" && message.pageUrl !== location.href) {
+          respond?.({ shown: false });
+          return false;
+        }
         const shown = document.visibilityState === "visible" && showToast(text, null, false);
         if (message.type === "contextListResult") respond?.({ shown });
         return false;
