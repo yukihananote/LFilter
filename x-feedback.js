@@ -427,6 +427,7 @@
         }
 
         let selectReason = "row-unmatched";
+        let readyMenuRow = null;
         const selected = await step(job, openTimeout, open => {
           if (open.length !== 1 || open[0] !== job.menu || trigger(job) !== button) {
             selectReason = "menu-changed";
@@ -444,6 +445,10 @@
           const { row } = inspected;
 
           if (job.action === "mute") {
+            if (typeof job.commitClick === "function") {
+              readyMenuRow = row;
+              return true;
+            }
             job.sent = true;
           } else {
             job.rowClicked = true;
@@ -454,6 +459,20 @@
         });
         if (!selected || job.sent || job.already) {
           if (!selected && !job.cancelled && !job.yielded) unmatchedReason = selectReason;
+          return;
+        }
+        if (readyMenuRow) {
+          const committed = await job.commitClick(job, () => {
+            const open = surfaces();
+            if (!live(job) || job.paused?.() || !job.current() ||
+                open.length !== 1 || open[0] !== job.menu || trigger(job) !== button) return false;
+            const rechecked = inspectMenu(job.menu, job);
+            if (rechecked.state !== "ready") return false;
+            job.sent = true;
+            rechecked.row.click();
+            return true;
+          });
+          if (!committed && !job.cancelled && !job.yielded) unmatchedReason = "commit-aborted";
           return;
         }
 
@@ -471,14 +490,33 @@
           return;
         }
 
+        let readyConfirm = false;
         await step(job, confirmTimeout, open => {
           if (open.length !== 1 || open[0] !== job.dialog) return false;
           const confirm = matchingDialog(job.dialog, job);
           if (!confirm) return false;
+          if (typeof job.commitClick === "function") {
+            readyConfirm = true;
+            return true;
+          }
           job.sent = true;
           confirm.click();
           return true;
         });
+        if (readyConfirm && !job.sent && !job.cancelled && !job.yielded) {
+          const committed = await job.commitClick(job, () => {
+            const open = surfaces();
+            if (!live(job) || job.paused?.() || !job.current() ||
+                open.length !== 1 || open[0] !== job.dialog) return false;
+            const reconfirm = matchingDialog(job.dialog, job);
+            if (!reconfirm) return false;
+            job.sent = true;
+            reconfirm.click();
+            return true;
+          });
+          if (!committed && !job.cancelled && !job.yielded) unmatchedReason = "commit-aborted";
+          return;
+        }
         if (!job.sent && !job.cancelled && !job.yielded) unmatchedReason = "confirm-unmatched";
       } finally {
         try { closeOwned(job); }

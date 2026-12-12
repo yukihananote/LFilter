@@ -16,6 +16,7 @@ if (typeof importScripts === "function" && !globalThis.LFilterDetector) {
   const PROOF_TTL = 60000;
   const PROOF_LIMIT = 1000;
   const SITES = Object.keys(D.PLATFORMS);
+  const X_AUTO = D.PLATFORMS.x.auto;
   const BUCKETS = ["white", "black", "once"];
   const PRIORITY = ["white", "once", "black"];
   const bool = (v) => typeof v === "boolean";
@@ -27,7 +28,7 @@ if (typeof importScripts === "function" && !globalThis.LFilterDetector) {
     onError: (error) => log(error?.code === "CACHE_INVALID" ? "CACHE_INVALID" : "CACHE_SAVE_FAILED")
   });
   const REQUESTS = new Set(["flushStorage", "patchSettings", "applyDecision", "removeDecision",
-    "saveList", "clearList", "exportData", "importData", "clearCache", "reset", "verifyTarget", "diagnostic", "editRule", "checkHostPermissions", "addXFollowingWhitelistBatch", "addYoutubeSubscribedWhitelistBatch"]);
+    "saveList", "clearList", "exportData", "importData", "clearCache", "reset", "verifyTarget", "diagnostic", "editRule", "checkHostPermissions", "addXFollowingWhitelistBatch", "addYoutubeSubscribedWhitelistBatch", "requestXFinalClick"]);
   const OPERATIONAL = new Set(["researchConcurrency", "xBlacklistAction", "xWhitelistFollowing", "youtubeWhitelistChannels"]);
   const diagnostics = new Map();
   const diagnosticCodes = new Set(["keys", "selector", "body"]);
@@ -623,6 +624,157 @@ if (typeof importScripts === "function" && !globalThis.LFilterDetector) {
   const X_AUTO_ACTION_TTL = 30000;
   const AUTO_X_ACTION_WINDOW = 60 * 60 * 1000;
   const AUTO_X_ACTION_MAX = 20;
+  const X_CLICK_TICKET = "lfilter_pending_x_click";
+  let pendingXClick;
+
+  function validXClickTicket(ticket, now = Date.now()) {
+    return Boolean(
+      D.record(ticket) &&
+      typeof ticket.nonce === "string" && /^[A-Za-z0-9_-]{8,64}$/.test(ticket.nonce) &&
+      typeof ticket.handle === "string" && D.listKey("x", ticket.handle) === ticket.handle &&
+      (ticket.action === "mute" || ticket.action === "block") &&
+      bool(ticket.auto) && integer(ticket.timestamp) &&
+      integer(ticket.expires) && ticket.expires > now &&
+      Number.isInteger(ticket.tabId) &&
+      (ticket.documentId === undefined || (typeof ticket.documentId === "string" && ticket.documentId.length > 0))
+    );
+  }
+
+  async function loadXClickTicket(now = Date.now()) {
+    if (pendingXClick === undefined) {
+      let stored = null;
+      try {
+        ({ [X_CLICK_TICKET]: stored = null } = await W.storage.session.get(X_CLICK_TICKET));
+      } catch {
+        stored = null;
+      }
+      pendingXClick = validXClickTicket(stored, now) ? stored : null;
+    }
+    if (pendingXClick && pendingXClick.expires <= now) {
+      pendingXClick = null;
+      try { await W.storage.session.set({ [X_CLICK_TICKET]: null }); } catch {}
+    }
+    return pendingXClick;
+  }
+
+  async function saveXClickTicket(ticket) {
+    await W.storage.session.set({ [X_CLICK_TICKET]: ticket });
+    pendingXClick = ticket;
+  }
+
+  async function clearXClickTicket(nonce) {
+    if (pendingXClick && nonce && pendingXClick.nonce !== nonce) return;
+    pendingXClick = null;
+    try { await W.storage.session.set({ [X_CLICK_TICKET]: null }); } catch {}
+  }
+
+  async function tabMissing(tabId) {
+    if (typeof W.tabs?.get !== "function") return false;
+    try {
+      const tab = await W.tabs.get(tabId);
+      return !tab;
+    } catch {
+      return true;
+    }
+  }
+
+  async function settleConflictingXClick(conflicts) {
+    const ticket = await loadXClickTicket();
+    if (!ticket || !conflicts(ticket)) return;
+    if (await tabMissing(ticket.tabId)) {
+      await clearXClickTicket(ticket.nonce);
+      return;
+    }
+    if (typeof W.tabs?.sendMessage !== "function") {
+      await clearXClickTicket(ticket.nonce);
+      return;
+    }
+    const opt = ticket.documentId ? { documentId: ticket.documentId } : { frameId: 0 };
+    try {
+      const ack = await withTimeout(W.tabs.sendMessage(ticket.tabId, {
+        type: "revokeXFinalClick", nonce: ticket.nonce
+      }, opt), 1000);
+      if (ack?.revoked === true || ack?.executed === true) {
+        await clearXClickTicket(ticket.nonce);
+        return;
+      }
+    } catch (error) {
+      const text = String(error?.message || "");
+      if (/receiving end does not exist|no tab with id/i.test(text) || await tabMissing(ticket.tabId)) {
+        await clearXClickTicket(ticket.nonce);
+        return;
+      }
+    }
+    if (ticket.expires > Date.now()) problem("RETRY_LATER");
+    await clearXClickTicket(ticket.nonce);
+  }
+
+  function settingsConflictWithTicket(settings, ticket) {
+    return !xActionEnabled(settings) || settings.xBlacklistAction !== ticket.action ||
+      (ticket.auto && !settings[X_AUTO]);
+  }
+
+  async function requestXFinalClick(state, sender, payload) {
+    if (!sender?.tab || sender.frameId !== 0) problem("FORBIDDEN");
+    if (!D.record(payload)) problem("INVALID");
+    const { rev, timestamp, expires, auto, handle, action, url, nonce } = payload;
+    if (!integer(rev) || !integer(timestamp) || !integer(expires) || !bool(auto) ||
+        typeof handle !== "string" || D.listKey("x", handle) !== handle ||
+        (action !== "mute" && action !== "block") ||
+        typeof url !== "string" || url.length > D.LIMIT.url ||
+        typeof nonce !== "string" || !/^[A-Za-z0-9_-]{8,64}$/.test(nonce)) {
+      problem("INVALID");
+    }
+    const now = Date.now();
+    const { local } = state;
+    if (expires <= now || D.siteFor(url) !== "x" ||
+        !xActionEnabled(local.settings) || local.settings.xBlacklistAction !== action ||
+        (auto && !local.settings[X_AUTO]) || !has(local.black.x, handle) ||
+        local.black.x[handle] !== timestamp || local.rev < rev) {
+      return { ...snapshot(state, "x"), committed: false };
+    }
+    if (await loadXClickTicket(now)) {
+      return { ...snapshot(state, "x"), committed: false };
+    }
+    if (typeof W.tabs?.sendMessage !== "function") {
+      return { ...snapshot(state, "x"), committed: false };
+    }
+    const ticket = {
+      nonce, handle, action, auto, timestamp,
+      expires: Math.min(expires, now + 5000),
+      tabId: sender.tab.id,
+      ...(typeof sender.documentId === "string" && sender.documentId ? { documentId: sender.documentId } : {})
+    };
+    try {
+      await saveXClickTicket(ticket);
+    } catch {
+      return { ...snapshot(state, "x"), committed: false };
+    }
+    const opt = sender.documentId ? { documentId: sender.documentId } : { frameId: 0 };
+    try {
+      const ack = await withTimeout(W.tabs.sendMessage(sender.tab.id, {
+        type: "executeXFinalClick", nonce, deadline: ticket.expires
+      }, opt), 1500);
+      await clearXClickTicket(nonce);
+      return { ...snapshot(state, "x"), committed: Boolean(ack?.committed) };
+    } catch (error) {
+      const text = String(error?.message || "");
+      if (/receiving end does not exist|no tab with id/i.test(text) || await tabMissing(sender.tab.id)) {
+        await clearXClickTicket(nonce);
+        return { ...snapshot(state, "x"), committed: false };
+      }
+      try {
+        const revoke = await withTimeout(W.tabs.sendMessage(sender.tab.id, {
+          type: "revokeXFinalClick", nonce
+        }, opt), 500);
+        if (revoke?.revoked === true || revoke?.executed === true) {
+          await clearXClickTicket(nonce);
+          return { ...snapshot(state, "x"), committed: revoke?.executed === true };
+        }
+      } catch {}
+      return { ...snapshot(state, "x"), committed: false };
+    }
+  }
 
   async function allowAutoXAction() {
     const now = Date.now();
@@ -877,13 +1029,44 @@ if (typeof importScripts === "function" && !globalThis.LFilterDetector) {
   const X_FOLLOWING_BATCH_LIMIT = D.LIMIT.followingBatchLimit;
   const X_FOLLOWING_WHITE_LIMIT = 10000;
 
+  async function verifyLiveXFollowingTab(sender, { owner, url, sessionId }) {
+    if (typeof W.tabs?.get !== "function" || typeof W.tabs?.sendMessage !== "function") return "stale";
+    let tab;
+    try {
+      tab = await W.tabs.get(sender.tab.id);
+    } catch {
+      return "stale";
+    }
+    if (!tab?.url || tab.url !== url || D.parseXFollowingUrl(tab.url) !== owner ||
+        (tab.pendingUrl && tab.pendingUrl !== url)) {
+      return "stale";
+    }
+    try {
+      const opt = sender.documentId ? { documentId: sender.documentId } : { frameId: 0 };
+      const ack = await withTimeout(W.tabs.sendMessage(sender.tab.id, {
+        type: "verifyXFollowingSession", owner, url, sessionId
+      }, opt), 1500);
+      if (ack?.valid !== true) return "stale";
+      return ack.hidden === true ? "hidden" : "live";
+    } catch {
+      return "stale";
+    }
+  }
+
+  async function requireLiveXFollowingTab(sender, info) {
+    const status = await verifyLiveXFollowingTab(sender, info);
+    if (status === "hidden") problem("RETRY_LATER");
+    if (status !== "live") problem("STALE");
+  }
+
   async function addXFollowingWhitelistBatch(state, site, payload, sender) {
     if (site !== "x" || !sender?.tab || sender.frameId !== 0) problem("FORBIDDEN");
     if (!D.record(payload)) problem("INVALID");
-    const { owner, url, keys } = payload;
+    const { owner, url, keys, sessionId } = payload;
     if (typeof owner !== "string" || owner.length > 15 ||
         D.listKey("x", owner) !== owner || !D.validKey("x", owner) ||
         typeof url !== "string" || url.length > D.LIMIT.url ||
+        typeof sessionId !== "string" || !/^[A-Za-z0-9_-]{8,64}$/.test(sessionId) ||
         !Array.isArray(keys) || keys.length < 1 || keys.length > X_FOLLOWING_BATCH_LIMIT) {
       problem("INVALID");
     }
@@ -914,6 +1097,8 @@ if (typeof importScripts === "function" && !globalThis.LFilterDetector) {
         addedKeys: [], alreadyWhiteKeys: [], protectedBlackKeys: [], limitSkippedKeys: []
       };
     }
+
+    await requireLiveXFollowingTab(sender, { owner, url, sessionId });
 
     const uniqueKeys = [...new Set(keys)];
     const addedKeys = [];
@@ -1274,6 +1459,7 @@ if (typeof importScripts === "function" && !globalThis.LFilterDetector) {
       protectedBlackKeys,
       limitSkippedKeys,
       unresolvedKeys: [...new Set([...(resolvedInfo?.unresolvedKeys || []), ...extraUnresolvedKeys])],
+      policyHeldKeys: extraUnresolvedKeys,
       retryableKeys: resolvedInfo?.retryableKeys || [],
       circuitOpen: Boolean(resolvedInfo?.circuitOpen),
       circuitRetryAt: resolvedInfo?.retryAt || 0
@@ -1318,6 +1504,9 @@ if (typeof importScripts === "function" && !globalThis.LFilterDetector) {
     if (!verified) problem("STALE", undefined, { staleReason: reason });
     if (current(state, site, key, [targetKey, creatorKey, ...verified.aliases]) ||
         (auto && !local.settings[D.PLATFORMS[site].auto])) problem("STALE");
+    if (site === "x" && choice !== "black") {
+      await settleConflictingXClick((ticket) => ticket.handle === key);
+    }
     // 書き込みが失敗しても、この background では使用済みの印が残る。
     // 判断の commit が成功した後は、再起動で未使用の旧版が復元されても
     // 判断がリストに残っている限り current() が二重適用を拒否する。
@@ -1361,6 +1550,9 @@ if (typeof importScripts === "function" && !globalThis.LFilterDetector) {
     const { local, session } = state;
     const source = bucket === "once" ? session.once : local[bucket];
     if (!has(source[site], key) || source[site][key] !== ts) problem("STALE");
+    if (site === "x" && bucket === "black") {
+      await settleConflictingXClick((ticket) => ticket.handle === key);
+    }
     const next = { ...local, rev: local.rev + 1 };
     let nextSession = session;
     if (bucket === "once") {
@@ -1419,6 +1611,9 @@ if (typeof importScripts === "function" && !globalThis.LFilterDetector) {
         ["white", "black"].every((other) =>
           (other === bucket && value === target) || !has(local[other][site], value)));
     if (alreadyCanonical) return { ...snapshot(state, null), ...result };
+    if (site === "x" && bucket === "white") {
+      await settleConflictingXClick((ticket) => ticket.handle === target);
+    }
     const next = { ...local, rev: local.rev + 1, white: clone(local.white), black: clone(local.black) };
     const nextSession = spellings.some((value) => has(session.once[site], value)) ? clone(session) : session;
     for (const value of spellings) {
@@ -1438,6 +1633,9 @@ if (typeof importScripts === "function" && !globalThis.LFilterDetector) {
 
   async function clearList(state, { bucket, site }) {
     if (!BUCKETS.includes(bucket) || !SITES.includes(site)) problem("INVALID");
+    if (site === "x" && bucket === "black") {
+      await settleConflictingXClick(() => true);
+    }
     const next = { ...state.local, rev: state.local.rev + 1 };
     const session = bucket === "once" ? { ...state.session, once: { ...state.session.once, [site]: {} } } : state.session;
     if (bucket !== "once") next[bucket] = { ...next[bucket], [site]: {} };
@@ -1473,6 +1671,8 @@ if (typeof importScripts === "function" && !globalThis.LFilterDetector) {
         delete nextSession.once[site][key];
       }
     }
+    await settleConflictingXClick((ticket) =>
+      settingsConflictWithTicket(settings, ticket) || next.black.x[ticket.handle] !== ticket.timestamp);
     const saved = await commit(state, next, null, null, nextSession);
     await setSettingsFailure(false);
     await notify(null, next.rev, true);
@@ -1482,7 +1682,7 @@ if (typeof importScripts === "function" && !globalThis.LFilterDetector) {
   async function dispatch(message, role, channelInfo) {
     if (!REQUESTS.has(message.type) ||
         !D.record(message.payload)) problem("INVALID");
-    if (["applyDecision", "diagnostic", "addXFollowingWhitelistBatch", "addYoutubeSubscribedWhitelistBatch"].includes(message.type) ? !role.site :
+    if (["applyDecision", "diagnostic", "addXFollowingWhitelistBatch", "addYoutubeSubscribedWhitelistBatch", "requestXFinalClick"].includes(message.type) ? !role.site :
         message.type !== "flushStorage" && !role.popup) problem("FORBIDDEN");
     if (role.popup) await checkHostPermissions();
     if (message.type === "checkHostPermissions") {
@@ -1510,12 +1710,14 @@ if (typeof importScripts === "function" && !globalThis.LFilterDetector) {
           else entries.add(rule);
           patch = { [field]: [...entries] };
         } else patch = sanitizePatch(message.payload);
+        const nextSettings = { ...old.settings, ...patch };
+        await settleConflictingXClick((ticket) => settingsConflictWithTicket(nextSettings, ticket));
         const operationalOnly = Object.keys(patch).every((key) => OPERATIONAL.has(key));
         const next = {
           ...old, rev: old.rev + 1,
           settingsRev: operationalOnly ? old.settingsRev : old.settingsRev + 1,
           settingsCommitRev: old.rev + 1,
-          settings: { ...old.settings, ...patch }
+          settings: nextSettings
         };
         const saved = await commit(state, next);
         await setSettingsFailure(false);
@@ -1528,6 +1730,8 @@ if (typeof importScripts === "function" && !globalThis.LFilterDetector) {
         return addXFollowingWhitelistBatch(state, role.site, message.payload, role.sender);
       case "addYoutubeSubscribedWhitelistBatch":
         return commitYoutubeSubscribedBatch(state, role.site, message.payload, role.sender, channelInfo);
+      case "requestXFinalClick":
+        return requestXFinalClick(state, role.sender, message.payload);
       case "removeDecision":
         return removeDecision(state, message.payload);
       case "saveList": {
@@ -1567,6 +1771,7 @@ if (typeof importScripts === "function" && !globalThis.LFilterDetector) {
         clearYoutubeChannelCache();
         const settings = { ...local.settings, enabled: true, enableYoutube: true, enableX: true,
           enableNote: true, customDomains: [], customExcludedLinks: [], customKeywords: [] };
+        await settleConflictingXClick((ticket) => settingsConflictWithTicket(settings, ticket));
         if (verification) await verification.clear(); else await cache.clear();
         const next = { ...local, settings, rev: local.rev + 1, settingsRev: local.settingsRev + 1,
           settingsCommitRev: local.rev + 1 };
@@ -1588,7 +1793,9 @@ if (typeof importScripts === "function" && !globalThis.LFilterDetector) {
   const CONTEXT_VIDEO_TIMEOUT = 15000;
   const CONTEXT_NOTIFY_ID = "lfilter-context-result";
   const YOUTUBE_ACCESS_ORIGINS = ["https://www.youtube.com/*"];
-  const TRANSIENT_VIDEO_REASONS = new Set(["queue_full", "circuit_open", "timeout", "network", "http_error"]);
+  const TRANSIENT_VIDEO_REASONS = new Set([
+    "queue_full", "circuit_open", "timeout", "network", "http_error", "youtube_channel_html_unverified"
+  ]);
 
   async function hostAccess() {
     if (typeof W.permissions?.contains !== "function") return true;

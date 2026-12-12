@@ -771,22 +771,25 @@
           return request("watch", new URL(key, ORIGIN.watch));
         });
         const marker = /"channelMetadataRenderer"\s*:\s*(?=\{)/g;
+        let markers = 0;
         for (let index = 0, match; index < 8 && (match = marker.exec(data)); index++) {
           const meta = jsonObjectAt(data, marker.lastIndex);
+          if (!meta) continue;
+          markers++;
           const keys = [meta?.channelUrl, meta?.vanityChannelUrl, ...list(meta?.ownerUrls)]
             .map((value) => D.listKey("youtube", value));
           if (is(CHANNEL, meta?.externalId)) keys.push(`/channel/${meta.externalId}`);
           const name = D.channelName(meta?.title);
           if (keys.includes(key)) return { name, keys: D.creatorKeys("youtube", keys) };
         }
-        return null;
+        return markers ? null : { error: "youtube_channel_html_unverified" };
       } catch (error) {
         if (error?.message === "circuit_open") return { error: "circuit_open", retryAt: error.retryAt };
         if ([429, 503].includes(error.http)) {
           const retryAt = open("youtube_html", LIMIT.htmlCircuit, error.retryAt);
           return { error: "circuit_open", retryAt };
         }
-        if (error?.http >= 400 && error.http < 500 && error.http !== 408) return null;
+        if (error?.http === 404 || error?.http === 410) return null;
         return { error: error?.message || "network" };
       }
     }

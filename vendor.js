@@ -10926,51 +10926,78 @@ var LFilterVendor = (() => {
     }
     return qrReady;
   }
-  async function decodeQR(imageData) {
+  function checkQRBudget(signal, deadline, now = Date.now) {
+    if (signal?.aborted || Number.isFinite(deadline) && now() >= deadline) {
+      throw new Error("timeout");
+    }
+  }
+  async function waitForQR(pending, signal) {
+    if (!signal) return pending;
+    let onAbort;
+    const aborted = new Promise((_2, reject) => {
+      onAbort = () => reject(new Error("timeout"));
+      signal.addEventListener("abort", onAbort, { once: true });
+      if (signal.aborted) onAbort();
+    });
+    try {
+      return await Promise.race([aborted, pending]);
+    } finally {
+      signal.removeEventListener("abort", onAbort);
+      void Promise.resolve(pending).catch(() => {
+      });
+    }
+  }
+  async function decodeQR(imageData, signal, deadline = Infinity, now = Date.now) {
     let ready;
     do {
+      checkQRBudget(signal, deadline, now);
       ready = ensureQR();
-      await ready;
+      await waitForQR(ready, signal);
+      checkQRBudget(signal, deadline, now);
     } while (ready !== qrReady);
     let results;
     try {
-      results = await T2(imageData, {
+      checkQRBudget(signal, deadline, now);
+      results = await waitForQR(T2(imageData, {
         formats: ["QRCode"],
         textMode: "Plain",
         maxNumberOfSymbols: MAX_QR_SYMBOLS,
         returnErrors: true
-      });
+      }), signal);
     } catch (error) {
+      checkQRBudget(signal, deadline, now);
       const benign = error instanceof TypeError || typeof error?.message === "string" && error.message.startsWith("Failed to allocate");
       if (ready === qrReady && !benign) {
         resetQR();
       }
       throw error;
     }
+    checkQRBudget(signal, deadline, now);
     const texts = [];
     const sequences = /* @__PURE__ */ new Map();
     let incomplete = results.length >= MAX_QR_SYMBOLS;
     for (const result of results) {
-      if (result.isValid !== true || result.error || typeof result.text !== "string") {
+      const valid = result.isValid === true && !result.error && typeof result.text === "string";
+      const size = result.sequenceSize;
+      if (typeof size !== "number" || size === -1) {
+        if (!valid) incomplete = true;
+        else if (result.text) texts.push(result.text);
+        continue;
+      }
+      const id = result.sequenceId;
+      if (!Number.isInteger(size) || size < 1 || size > 16 || typeof id !== "string" || id.length === 0) {
         incomplete = true;
         continue;
       }
-      if (result.text) texts.push(result.text);
-      if (typeof result.sequenceSize === "number" && result.sequenceSize !== -1) {
-        const size = result.sequenceSize;
-        const index = result.sequenceIndex;
-        if (!Number.isInteger(size) || size < 1 || size > 16 || !Number.isInteger(index) || index < 0 || index >= size) {
-          incomplete = true;
-          continue;
-        }
-        const key = `${result.sequenceId}\0${size}`;
-        let entry = sequences.get(key);
-        if (!entry) sequences.set(key, entry = { parts: new Array(size), conflict: false });
-        if (typeof entry.parts[index] === "string" && entry.parts[index] !== result.text) {
-          entry.conflict = true;
-        } else if (!entry.conflict) {
-          entry.parts[index] = result.text;
-        }
+      const key = `${id}\0${size}`;
+      let entry = sequences.get(key);
+      if (!entry) sequences.set(key, entry = { parts: new Array(size), conflict: false });
+      const index = result.sequenceIndex;
+      if (!valid || !Number.isInteger(index) || index < 0 || index >= size || typeof entry.parts[index] === "string" && entry.parts[index] !== result.text) {
+        entry.conflict = true;
+        incomplete = true;
+      } else if (!entry.conflict) {
+        entry.parts[index] = result.text;
       }
     }
     for (const { parts, conflict } of sequences.values()) {
@@ -10980,9 +11007,15 @@ var LFilterVendor = (() => {
           complete = false;
         }
       }
-      if (complete) texts.push(parts.join(""));
-      else incomplete = true;
+      if (complete) {
+        const joined = parts.join("");
+        if (joined.includes("\uFFFD")) incomplete = true;
+        else if (joined) texts.push(joined);
+      } else {
+        incomplete = true;
+      }
     }
+    checkQRBudget(signal, deadline, now);
     return { texts, incomplete };
   }
   return __toCommonJS(vendor_exports);

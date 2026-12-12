@@ -67,12 +67,53 @@
     return null;
   }
 
-  async function readQR(bytes, mime) {
+  const budgets = new WeakMap();
+
+  const budgetExpired = (signal, deadline, now = Date.now) =>
+    Boolean(signal?.aborted) || (Number.isFinite(deadline) && now() >= deadline);
+
+  function checkBudget(signal, deadline, now = Date.now) {
+    if (budgetExpired(signal, deadline, now)) throw new Error("timeout");
+  }
+
+  async function bitmapForQR(bytes, mime, signal, deadline, now = Date.now) {
+    checkBudget(signal, deadline, now);
+    let settled = false;
+    let onAbort;
+    const aborted = new Promise((_, reject) => {
+      onAbort = () => reject(new Error("timeout"));
+      signal?.addEventListener("abort", onAbort, { once: true });
+      if (signal?.aborted) onAbort();
+    });
+    const pending = createImageBitmap(new Blob([bytes], { type: mime })).then((bitmap) => {
+      if (settled || budgetExpired(signal, deadline, now)) {
+        bitmap.close();
+        throw new Error("timeout");
+      }
+      return bitmap;
+    });
+    try {
+      const bitmap = await Promise.race([aborted, pending]);
+      settled = true;
+      return bitmap;
+    } finally {
+      settled = true;
+      signal?.removeEventListener("abort", onAbort);
+      void pending.catch(() => {});
+    }
+  }
+
+  async function readQR(bytes, mime, signal) {
+    const budget = signal ? budgets.get(signal) : null;
+    const deadline = budget?.deadline ?? Infinity;
+    const clock = budget?.now ?? Date.now;
+    checkBudget(signal, deadline, clock);
     const size = geometry(bytes);
     if (!size || size[2] !== mime || !size[0] || !size[1] || size[0] * size[1] > 4000000) return null;
-    const bitmap = await createImageBitmap(new Blob([bytes], { type: mime }));
+    const bitmap = await bitmapForQR(bytes, mime, signal, deadline, clock);
     let imageData;
     try {
+      checkBudget(signal, deadline, clock);
       if (bitmap.width * bitmap.height > 4000000) return null;
       const canvas = new OffscreenCanvas(bitmap.width, bitmap.height);
       const context = canvas.getContext("2d");
@@ -82,10 +123,18 @@
     } finally {
       bitmap.close();
     }
-    return globalThis.LFilterVendor.decodeQR(imageData);
+    checkBudget(signal, deadline, clock);
+    return globalThis.LFilterVendor.decodeQR(imageData, signal, deadline, clock);
   }
 
-  function create({ transport, now = Date.now, researchConcurrency = 8 } = {}) {
+  function create({
+    transport,
+    now = Date.now,
+    budgetNow = now === Date.now && typeof globalThis.performance?.now === "function"
+      ? () => globalThis.performance.now()
+      : now,
+    researchConcurrency = 8
+  } = {}) {
     const validConcurrency = value => Number.isInteger(value) && value >= 1 && value <= 20;
     if (!validConcurrency(researchConcurrency)) throw new RangeError("researchConcurrency");
     const queue = [];
@@ -98,10 +147,10 @@
       clearTimeout(timer);
       timer = 0;
       if (running >= workers || !queue.length) return;
-      const delay = lastStart + 500 - now();
-      if (delay > 0) { timer = setTimeout(pump, delay); return; }
+      const delay = lastStart + 500 - budgetNow();
+      if (delay > 0) { timer = setTimeout(pump, Math.min(500, delay)); return; }
       const { job, resolve, reject } = queue.shift();
-      lastStart = now();
+      lastStart = budgetNow();
       running++;
       Promise.resolve().then(job).then(resolve, reject).finally(() => { running--; pump(); });
       pump();
@@ -131,7 +180,23 @@
     }
 
     async function inspect(value, rules) {
-      const signal = AbortSignal.timeout(8000);
+      const budget = 8000;
+      const deadline = budgetNow() + budget;
+      const signal = AbortSignal.timeout(budget);
+      budgets.set(signal, { deadline, now: budgetNow });
+      try {
+        const result = await runInspect(value, rules, signal, deadline);
+        if ((result?.status === "positive" || result?.status === "negative") &&
+            budgetExpired(signal, deadline, budgetNow)) {
+          return { status: "unverified", retryAt: now() + TRANSIENT.timeout };
+        }
+        return result;
+      } finally {
+        budgets.delete(signal);
+      }
+    }
+
+    async function runInspect(value, rules, signal, deadline) {
       const positive = { status: "positive", reason: "external_server", ttl: 30 * oneDay };
       const negative = { status: "negative", ttl: oneDay };
       const unavailable = { status: "unverified", ttl: tenMinutes };
@@ -140,8 +205,10 @@
         let url = value;
         let response;
         for (let hop = 0; hop <= 5; hop++) {
+          checkBudget(signal, deadline, budgetNow);
           if (!eligible(url) || !ruleAllowed(url, rules)) return unavailable;
           response = await transport(url, { signal, type: "html", limit: htmlLimit });
+          checkBudget(signal, deadline, budgetNow);
           if (![301, 302, 303, 307, 308].includes(response.status)) break;
           if (!response.location) return unavailable;
           const destination = helpers.destination(response.location, url);
@@ -237,12 +304,13 @@
               continue;
             }
             if (res?.status !== 200 || !res.bytes || res.bytes.length > 1024 * 1024) { incomplete = true; continue; }
-            const decoded = await readQR(res.bytes, res.mime);
+            const decoded = await readQR(res.bytes, res.mime, signal);
             if (!decoded) { incomplete = true; continue; }
             if (decoded.texts.some((text) => lineMatch(text, rules))) return positive;
             if (decoded.incomplete) incomplete = true;
           } catch (error) {
-            if (error?.message === "timeout" || error?.name === "TimeoutError" || signal.aborted) {
+            if (error?.message === "timeout" || error?.name === "TimeoutError" ||
+                error?.name === "AbortError" || signal.aborted) {
               transientAt = Math.max(transientAt, now() + TRANSIENT.timeout);
               incomplete = true;
               break;
@@ -255,7 +323,8 @@
         if (!incomplete) return negative;
         return transientAt ? { status: "unverified", retryAt: transientAt } : unavailable;
       } catch (error) {
-        if (error?.name === "TimeoutError" || signal.aborted) {
+        if (error?.message === "timeout" || error?.name === "TimeoutError" ||
+            error?.name === "AbortError" || budgetExpired(signal, deadline, budgetNow)) {
           return { status: "unverified", retryAt: now() + TRANSIENT.timeout };
         }
         const transient = TRANSIENT[error?.message];

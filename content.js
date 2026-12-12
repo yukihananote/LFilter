@@ -89,9 +89,12 @@
   const seenXActions = new Map();
   const manualXRevs = new Map();
   const manualXNotices = new Map();
+  const pendingFinalClicks = new Map();
+  const executedFinalClicks = new Map();
   const xFallbackBatch = new Map();
   const xFallbackOverflow = { mute: 0, block: 0 };
   let activeXAction = null;
+  let nextXClickNonce = 1;
   let xActionQuietUntil = 0;
   let xActionTimer = 0;
   let xFallbackTimer = 0;
@@ -355,7 +358,8 @@
       retainedManualRevs.add(activeXAction.rev);
     }
     for (const [seenRev, record] of manualXRevs) {
-      if (record.until <= now && !retainedManualRevs.has(seenRev)) {
+      if (record.until <= now && !retainedManualRevs.has(seenRev) &&
+          !manualXNotices.has(seenRev)) {
         manualXRevs.delete(seenRev);
       }
     }
@@ -405,6 +409,7 @@
   function cancelXAction() {
     clearManualXNotices();
     pendingXActions.clear();
+    pendingFinalClicks.clear();
     clearTimeout(xActionTimer);
     xActionTimer = 0;
     clearTimeout(xFallbackTimer);
@@ -421,6 +426,7 @@
     xActionTimer = 0;
     clearTimeout(xFallbackTimer);
     xFallbackTimer = 0;
+    pendingFinalClicks.clear();
     for (const [handle, job] of pendingXActions) {
       if (!job.auto) {
         pendingXActions.delete(handle);
@@ -501,6 +507,51 @@
             const current = xTarget(node);
             return xActionTargetMatches(job, current) && current.id === id && current.hide === hide;
           },
+          async commitClick(runJob, performSyncClick) {
+            const started = Date.now();
+            const waitMs = Math.min(3000, runJob.expires - started);
+            if (waitMs <= 0) return false;
+            const expires = started + waitMs;
+            const monoNow = typeof globalThis.performance?.now === "function"
+              ? () => globalThis.performance.now()
+              : null;
+            const localDeadline = monoNow ? monoNow() + waitMs : Infinity;
+            const nonce = globalThis.crypto?.randomUUID?.() || "xclk-" + String(nextXClickNonce++).padStart(6, "0");
+            let timer;
+            let clicked = false;
+            pendingFinalClicks.set(nonce, () => {
+              pendingFinalClicks.delete(nonce);
+              if (Date.now() >= expires || (monoNow && monoNow() >= localDeadline) ||
+                  contextInvalidated || xActionPageAway || document.hidden ||
+                  runJob.cancelled || runJob.yielded || !xActionStateMatches(runJob)) {
+                return false;
+              }
+              clicked = Boolean(performSyncClick());
+              return clicked;
+            });
+            try {
+              const reply = await Promise.race([
+                ask("requestXFinalClick", {
+                  rev: runJob.rev,
+                  handle: runJob.handle,
+                  action: runJob.action,
+                  timestamp: runJob.timestamp,
+                  expires,
+                  auto: runJob.auto,
+                  url: location.href,
+                  nonce
+                }),
+                new Promise((resolve) => {
+                  timer = setTimeout(() => resolve({ ok: false, code: "TIMEOUT" }), waitMs);
+                })
+              ]);
+              if (reply?.ok && reply.data) accept(reply.data);
+              return clicked || Boolean(reply?.ok && reply.data?.committed);
+            } finally {
+              clearTimeout(timer);
+              pendingFinalClicks.delete(nonce);
+            }
+          },
           onResult({ ok, reason }) {
             if (activeXAction === job) activeXAction = null;
             if (!job.auto) {
@@ -559,6 +610,7 @@
   const X_FOLLOWING_SESSION_LIMIT = 2000;
   const X_FOLLOWING_RETRY_LIMIT = 3;
   let followingSession = null;
+  let nextFollowingSessionId = 1;
 
   function resetFollowingWhitelist() {
     if (!followingSession) return;
@@ -573,6 +625,7 @@
     }
     resetFollowingWhitelist();
     followingSession = {
+      id: globalThis.crypto?.randomUUID?.() || "xf-" + String(nextFollowingSessionId++).padStart(6, "0"),
       generation,
       owner,
       handled: new Set(),
@@ -649,8 +702,9 @@
     return handles.size === 1 ? [...handles][0] : null;
   }
 
-  function xFollowingContext() {
-    if (window.top !== window || SITE !== "x" || !ready || contextInvalidated || document.hidden ||
+  function xFollowingContext({ allowHidden = false } = {}) {
+    if (window.top !== window || SITE !== "x" || !ready || contextInvalidated ||
+        (!allowHidden && document.hidden) ||
         !D.xWhitelistFollowingEnabled(state?.settings)) return null;
     const owner = D.parseXFollowingUrl(location.href);
     if (!owner || xOwnProfileHandle() !== owner) return null;
@@ -721,7 +775,7 @@
   }
 
   function scheduleFollowingFlush(session, delayOverride = null) {
-    if (contextInvalidated || !session.pending.size || session.inFlight.size) return;
+    if (contextInvalidated || document.hidden || !session.pending.size || session.inFlight.size) return;
     const now = Date.now();
     const waitMs = Math.max(
       delayOverride !== null ? Math.max(0, delayOverride) : Math.max(
@@ -743,7 +797,7 @@
 
   async function flushFollowingWhitelist(session) {
     if (checkRoute() || followingSession !== session || contextInvalidated ||
-        session.inFlight.size || !session.pending.size) return;
+        document.hidden || session.inFlight.size || !session.pending.size) return;
     const ctx = xFollowingContext();
     if (!ctx || ctx.owner !== session.owner) {
       resetFollowingWhitelist();
@@ -766,7 +820,7 @@
     let reply;
     try {
       reply = await ask("addXFollowingWhitelistBatch", {
-        owner: ctx.owner, url: location.href, keys: batch
+        owner: ctx.owner, url: location.href, sessionId: session.id, keys: batch
       });
     } catch {
       reply = null;
@@ -812,7 +866,16 @@
       return;
     }
 
-    if (["INVALID", "FORBIDDEN"].includes(reply?.code)) {
+    if (reply?.code === "RETRY_LATER") {
+      for (const key of batch) {
+        if (!session.handled.has(key)) session.pending.add(key);
+      }
+      if (!session.firstQueuedAt && session.pending.size) session.firstQueuedAt = Date.now();
+      session.notBefore = Math.max(session.notBefore || 0, Date.now() + 5000);
+      if (!document.hidden && session.pending.size) scheduleFollowingFlush(session);
+      return;
+    }
+    if (["INVALID", "FORBIDDEN", "STALE"].includes(reply?.code)) {
       resetFollowingWhitelist();
       return;
     }
@@ -904,6 +967,10 @@
     "ytd-subscription-notification-toggle-button-renderer," +
     "yt-subscription-notification-toggle-button-view-model";
 
+  function youtubeBlackHandleStamp(black) {
+    return JSON.stringify(Object.keys(black || {}).filter(k => k.startsWith("/@")).sort());
+  }
+
   function ensureYoutubeChannelSession() {
     if (youtubeChannelSession && youtubeChannelSession.generation === generation) {
       return youtubeChannelSession;
@@ -913,6 +980,7 @@
       id: globalThis.crypto?.randomUUID?.() || "yt-ch-" + String(nextYoutubeChannelSessionId++).padStart(4, "0"),
       generation,
       handled: new Set(),
+      policyHeld: new Map(),
       pending: new Map(),
       inFlight: new Map(),
       timer: 0,
@@ -1149,14 +1217,20 @@
 
     if (reply?.ok) {
       const data = reply.data;
-      if (data) accept(data);
       if (data?.disabled) {
+        accept(data);
         resetYoutubeChannelsWhitelist();
         return;
       }
+      const heldKeys = new Set(data?.policyHeldKeys || []);
+      const heldAt = youtubeBlackHandleStamp(data?.black);
       const retryableSet = new Set(data?.retryableKeys || []);
       let reQueued = false;
       for (const item of batch) {
+        if (heldKeys.has(item.key)) {
+          session.policyHeld.set(item.key, heldAt);
+          continue;
+        }
         if (!retryableSet.has(item.key)) {
           session.handled.add(item.key);
         } else if (data?.circuitOpen || session.retryCount < YOUTUBE_CHANNEL_RETRY_LIMIT) {
@@ -1168,6 +1242,8 @@
           session.handled.add(item.key);
         }
       }
+      if (data) accept(data);
+      if (heldKeys.size && heldAt !== youtubeBlackHandleStamp(state?.black)) schedule();
       if (!retryableSet.size) session.retryCount = 0;
       else if (reQueued) {
         session.retryCount++;
@@ -1289,24 +1365,34 @@
     if (!ctx) return true;
 
     const session = ensureYoutubeChannelSession();
+    const currentBlackHandleStamp = youtubeBlackHandleStamp(state?.black);
     let added = false;
     for (const cell of ctx.root.querySelectorAll("ytd-channel-renderer")) {
       const item = youtubeChannelCellItem(cell, ctx.root, cache);
       if (!item) continue;
       if (item.keys.some(k => D.own(state.black, k))) {
+        session.policyHeld.delete(item.key);
         session.handled.add(item.key);
         continue;
       }
       const idKey = item.keys.find(k => k.startsWith("/channel/"));
       const hasLegacyHandle = item.keys.some(k => k !== idKey && D.own(state.white, k));
       if (idKey && D.own(state.white, idKey) && !hasLegacyHandle) {
+        session.policyHeld.delete(item.key);
         session.handled.add(item.key);
         continue;
+      }
+      if (session.policyHeld.has(item.key)) {
+        if (session.policyHeld.get(item.key) === currentBlackHandleStamp &&
+            !item.keys.some(k => k.startsWith("/@"))) {
+          continue;
+        }
+        session.policyHeld.delete(item.key);
       }
       if (session.handled.has(item.key) || session.pending.has(item.key) || session.inFlight.has(item.key)) {
         continue;
       }
-      if (session.handled.size + session.pending.size + session.inFlight.size >= YOUTUBE_CHANNEL_SESSION_LIMIT) {
+      if (session.handled.size + session.policyHeld.size + session.pending.size + session.inFlight.size >= YOUTUBE_CHANNEL_SESSION_LIMIT) {
         if (!session.warnedLimit) {
           session.warnedLimit = true;
           showToast("このページでの自動追加上限に達しました。");
@@ -1404,6 +1490,7 @@
 
   function accept(data) {
     if (!data || data.rev < (state?.rev ?? 0)) return;
+    const prevYoutubeBlack = SITE === "youtube" ? youtubeBlackHandleStamp(state?.black) : "";
     if (!state || data.settingsRev !== state.settingsRev) {
       autoFailures.clear();
       remote = new WeakMap();
@@ -1413,6 +1500,10 @@
     if (xFeedback) reconcileXActions();
     if (followingSession && !D.xWhitelistFollowingEnabled(state.settings)) resetFollowingWhitelist();
     if (youtubeChannelSession && !D.youtubeWhitelistChannelsEnabled?.(state.settings)) resetYoutubeChannelsWhitelist();
+    if (SITE === "youtube" && youtubeChannelSession?.policyHeld.size &&
+        prevYoutubeBlack !== youtubeBlackHandleStamp(state.black)) {
+      schedule();
+    }
     if (!D.enabled(state.settings, SITE)) {
       clearAll();
       clearDiagnostic();
@@ -1453,6 +1544,46 @@
   }
 
   W.runtime.onMessage.addListener((message, sender, respond) => {
+    if (sender.id === W.runtime.id && !sender.tab &&
+        message?.type === "verifyXFollowingSession") {
+      const s = followingSession;
+      respond?.({
+        valid: Boolean(
+          SITE === "x" && !xActionPageAway &&
+          s && s.id === message.sessionId && s.generation === generation &&
+          s.owner === message.owner && location.href === message.url &&
+          xFollowingContext({ allowHidden: true })?.owner === message.owner
+        ),
+        hidden: Boolean(document.hidden)
+      });
+      return false;
+    }
+    if (sender.id === W.runtime.id && !sender.tab &&
+        message?.type === "executeXFinalClick") {
+      const fn = typeof message.nonce === "string" ? pendingFinalClicks.get(message.nonce) : null;
+      if (fn) pendingFinalClicks.delete(message.nonce);
+      const committed = Boolean(
+        fn && Number.isSafeInteger(message.deadline) && Date.now() < message.deadline && fn()
+      );
+      if (committed) {
+        const now = Date.now();
+        for (const [key, exp] of executedFinalClicks) {
+          if (exp <= now || executedFinalClicks.size >= 32) executedFinalClicks.delete(key);
+        }
+        executedFinalClicks.set(message.nonce, Math.max(message.deadline, now) + 60000);
+      }
+      respond?.({ committed });
+      return false;
+    }
+    if (sender.id === W.runtime.id && !sender.tab &&
+        message?.type === "revokeXFinalClick") {
+      const nonce = typeof message.nonce === "string" ? message.nonce : "";
+      if (nonce) pendingFinalClicks.delete(nonce);
+      const exp = nonce ? executedFinalClicks.get(nonce) : 0;
+      const executed = Boolean(nonce && executedFinalClicks.delete(nonce) && exp > Date.now());
+      respond?.({ revoked: !executed, executed });
+      return false;
+    }
     if (sender.id === W.runtime.id && !sender.tab &&
         message?.type === "verifyYoutubeChannelsSession") {
       respond?.({
